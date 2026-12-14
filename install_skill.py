@@ -44,6 +44,10 @@ def install_to(name: str) -> None:
     for skill_dir in sorted((REPO_ROOT / "skills").iterdir()):
         if not (skill_dir / "SKILL.md").is_file():
             continue
+        if name == "muse" and skill_dir.name != "muse-cloud-followup":
+            continue
+        if name != "muse" and skill_dir.name == "muse-cloud-followup":
+            continue
         dst_skill = spec["skills"] / skill_dir.name
         shutil.copytree(skill_dir, dst_skill, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
         if skill_dir.name == "xiaomi-crm-daily":

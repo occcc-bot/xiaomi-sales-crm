@@ -579,7 +579,11 @@ function taskDialog(customer=null,task=null) {
       <label class="field">跟进依据（选填）<input name="trigger_reason" placeholder="例如：客户希望周六前收到方案"></label>`}
     </form><div class="dfoot"><button class="btn" data-close>取消</button><button class="btn primary" type="submit" form="taskForm" id="taskSubmit">${task?'保存改期':'创建任务'}</button></div>`;
   taskWho(); show('taskModal');
-  $('taskDate').onchange=()=>{if(task && $('taskDate').value!==date) $('taskTime').value='';};
+  $('taskDate').onchange=()=>{
+    if(!task || $('taskDate').value===date) return;
+    const curTime=$('taskTime').value.trim();
+    if(curTime===date || /^(今天|今日|明天|明日|后天|昨天|昨日)/.test(curTime)) $('taskTime').value='';
+  };
   ($('lookup')||$('taskForm').elements.suggested_action||$('taskDate')).focus();
   $('taskForm').onsubmit=event=>{event.preventDefault(); perform($('taskSubmit'),saveTask);};
 }

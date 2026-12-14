@@ -118,7 +118,7 @@ python skills/xiaomi-crm-daily/scripts/sync_wechat.py
 
 仓库额外提供了一枚轻量云端技能 **[skills/muse-cloud-followup/SKILL.md](skills/muse-cloud-followup/SKILL.md)**，专供已连接 Notion 或飞书多维表格的 **Muse AI**（或云端随身助手）使用：
 - **职责清晰不打架**：数据清洗与建档已在本地完成，Muse 侧**对 `客户资料库` 严格只读**（仅在 Notion 下支持口头把已完成任务核销为 `已完成` 并由本地自动回拉）。
-- **错峰半小时定时提醒**：本地设在 `08:30` / `13:30` / `21:00` 同步上云；Muse 设在 **`09:00`（推送今日试驾 + 逾期/高优待办与复制话术）** 和 **`19:30`（补漏催办 + 提醒适合晚间联系的客户）**，具体定时任务 Prompt 模板直接从 [muse-cloud-followup/SKILL.md](skills/muse-cloud-followup/SKILL.md) 复制即可。
+- **错峰半小时定时提醒**：本地设在 `08:30` / `13:30` / `21:30` 同步上云；Muse 设在 **`09:00`（推送今日试驾 + 逾期/高优待办与复制话术）** 和 **`19:30`（晚间黄金档补漏催办 + 提醒适合晚间联系的客户）**，具体定时任务 Prompt 模板直接从 [muse-cloud-followup/SKILL.md](skills/muse-cloud-followup/SKILL.md) 复制即可。
 
 ---
 
