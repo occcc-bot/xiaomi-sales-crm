@@ -12,7 +12,8 @@
   <a href="docs/preview/customers.png">📊 查看客户档案库截图</a> ·
   <a href="docs/preview/mobile.png">📱 查看分屏/窄屏模式截图</a> ·
   <a href="AGENTS.md">🤖 智能体自动部署与定时手册</a> ·
-  <a href="skills/xiaomi-crm-daily/SKILL.md">⚙️ 每日工作流规范</a> ·
+  <a href="skills/xiaomi-crm-daily/SKILL.md">⚙️ 本地每日工作流</a> ·
+  <a href="skills/muse-cloud-followup/SKILL.md">📱 Muse 云端盯盘技能</a> ·
   <a href="skills/xiaomi-crm-daily/references/schema.md">📋 完整字段字典</a>
 </p>
 
@@ -109,6 +110,14 @@ python skills/xiaomi-crm-daily/scripts/sync_wechat.py
 点击工作台右上角 **「同步设置（⚙️）」** 即可绑定云端表格：
 - **默认最小化同步**：默认仅同步已确认客户（`role=customer`）的业务属性列与跟进任务，并使用随机生成的 `XM-…` 客户编号代替原始账号标识；待分类、同事与演示数据绝不上传。
 - **可选扩展内容**：如需在 Notion 客户页内同步「深度用户画像」或「最近 12 条对话与 5 条朋友圈摘录」，可在设置中单独勾选对应开关——开启后系统仅维护页面内的 **「CRM 自动更新」专属段落**，不会覆盖销售在页面其他位置手写的笔记。
+
+---
+
+## 📱 配合 Muse AI 开启云端错峰盯盘与展厅查档
+
+仓库额外提供了一枚轻量云端技能 **[skills/muse-cloud-followup/SKILL.md](skills/muse-cloud-followup/SKILL.md)**，专供已连接 Notion 或飞书多维表格的 **Muse AI**（或云端随身助手）使用：
+- **职责清晰不打架**：数据清洗与建档已在本地完成，Muse 侧**对 `客户资料库` 严格只读**（仅在 Notion 下支持口头把已完成任务核销为 `已完成` 并由本地自动回拉）。
+- **错峰半小时定时提醒**：本地设在 `08:30` / `13:30` / `21:00` 同步上云；Muse 设在 **`09:00`（推送今日试驾 + 逾期/高优待办与复制话术）** 和 **`19:30`（补漏催办 + 提醒适合晚间联系的客户）**，具体定时任务 Prompt 模板直接从 [muse-cloud-followup/SKILL.md](skills/muse-cloud-followup/SKILL.md) 复制即可。
 
 ---
 
