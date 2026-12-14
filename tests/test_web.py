@@ -91,6 +91,18 @@ class WebTest(unittest.TestCase):
             }, [mid])
         return self.db.execute("SELECT id FROM commitments").fetchone()[0]
 
+    def test_public_inbox_ignores_remote_paths_and_rejects_demo(self):
+        inbox = self.path.parent / 'inbox'
+        row = {'message_id':'m1', 'contact_id':'c1', 'sender':'sales', 'content':'测试', 'timestamp':'2030-01-01 12:00'}
+        (self.path.parent/'other.json').write_text(json.dumps([row]), encoding='utf-8')
+        api = '/api/inbox/sync'
+        self.assertEqual(self.request('POST', api, {'inbox':'..'})['coverage'], 'empty')
+        (inbox/'valid.json').write_text(json.dumps([row]), encoding='utf-8')
+        self.assertEqual(self.request('POST', api)['messages_inserted'], 1)
+        self.assertEqual(self.request('POST', api)['messages_inserted'], 0)
+        self.handler.demo_only = True
+        self.request('POST', api, expected=400)
+
     def test_soft_exclusion_and_restore_both_routes(self):
         ids = [self.create(), self.create("2001-01-01"), self.create(), self.create()]
         for task_id, status in zip(ids[2:], ("暂缓", "已完成")):

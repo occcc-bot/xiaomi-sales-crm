@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import csv
+from contextlib import closing
 import json
 import sqlite3
 import uuid
@@ -185,13 +186,8 @@ def backup(db_path):
         return filename
     tmp = directory / (uuid.uuid4().hex + '.tmp')
     try:
-        src = sqlite3.connect(str(db_path))
-        dest = sqlite3.connect(str(tmp))
-        try:
+        with closing(sqlite3.connect(str(db_path))) as src, closing(sqlite3.connect(str(tmp))) as dest:
             src.backup(dest)
-        finally:
-            src.close()
-            dest.close()
         tmp.replace(filename)
     finally:
         tmp.unlink(missing_ok=True)

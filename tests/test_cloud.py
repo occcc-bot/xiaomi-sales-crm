@@ -1,6 +1,7 @@
 """Offline cloud sync regression tests. Run: python -B -m unittest discover -s tests -p test_cloud.py"""
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import multiprocessing
 from pathlib import Path
@@ -45,12 +46,13 @@ class CloudTest(unittest.TestCase):
         crm_db.set_settings(self.conn, CONFIG)
         self.calls = []
         self.pages = []
+        self.blocks = {}
         self.hook = None
         http = patch.object(cloud, '_http_json', self.http)
         http.start()
         self.addCleanup(http.stop)
 
-    def http(self, method, url, headers, body):
+    def http(self, method, url, headers, body=None):
         self.calls.append((method, url, body))
         if self.hook:
             result = self.hook(method, url, body)
@@ -67,9 +69,36 @@ class CloudTest(unittest.TestCase):
         if '/records' in url:
             rid = url.rsplit('/', 1)[1] if method == 'PUT' else f'rec{len(self.calls)}'
             return {'code': 0, 'data': {'record': {'record_id': rid}}}
+        if '/blocks/' in url:
+            return self.block_http(method, url, body)
         if '/pages' in url or '/databases' in url:
-            return {'id': url.rsplit('/', 1)[1] if method == 'PATCH' else f'page{len(self.calls)}'}
+            pid = url.rsplit('/', 1)[1] if method == 'PATCH' else f'page{len(self.calls)}'
+            return {'id': pid, 'parent': {'type': 'database_id', 'database_id': 'customers'},
+                    'last_edited_by': {'id': 'bot'}}
         raise AssertionError((method, url))
+
+    def block_http(self, method, url, body):
+        path = url.split('/blocks/')[1].split('?')[0]
+        if path.endswith('/children'):
+            pid = path.split('/')[0]
+            if method == 'GET':
+                children = [b for b in self.blocks.values() if b['parent'].get('page_id') == pid]
+                return {'results': deepcopy(children), 'has_more': False}
+            self.assertEqual(method, 'PATCH')
+            self.assertEqual(len(body['children']), 1)
+            bid = f'block{len(self.blocks)}'
+            self.blocks[bid] = {**deepcopy(body['children'][0]), 'id': bid,
+                                'parent': {'type': 'page_id', 'page_id': pid},
+                                'created_by': {'id': 'bot'}, 'last_edited_by': {'id': 'bot'}}
+            return {'results': [deepcopy(self.blocks[bid])], 'has_more': False}
+        if method != 'GET':
+            self.assertEqual(method, 'PATCH')
+            self.assertEqual(set(body), {'paragraph'})
+            self.blocks[path].update(deepcopy(body))
+        return deepcopy(self.blocks[path])
+
+    def block_writes(self):
+        return [(m, url.split('/blocks/')[1]) for m, url, _ in self.calls if '/blocks/' in url and m != 'GET']
 
     def execute(self, sql, args=()):
         with self.conn:
@@ -134,14 +163,15 @@ class CloudTest(unittest.TestCase):
         self.assertEqual(self.calls[1][2]['properties']['wxid']['rich_text'][0]['text']['content'], code)
         self.assertEqual(self.calls[4][2]['fields']['wxid'], code)
         self.assertEqual(self.calls[5][2]['fields']['客户'], code)
+        self.assertFalse(any('/blocks' in url for _, url, _ in self.calls))
+        self.assertNotIn('children', self.calls[1][2])
         self.calls.clear()
-        crm_db.set_settings(self.conn, {'cloud_include_raw': '1', 'cloud_include_persona': '1'})
         self.synced(cloud.sync_notion(self.path, force_all=True), 1, 1)
         self.assertFalse(any('/blocks' in url or method == 'DELETE' for method, url, _ in self.calls))
         writes = [(m, set(b)) for m, url, b in self.calls if '/pages' in url]
         self.assertEqual(writes, [('PATCH', {'properties'})] * 2)
         self.assertNotIn('状态', self.calls[-1][2]['properties'])
-        self.assertNotIn('private-chat', json.dumps(self.calls))
+        self.assertNotIn('private-', json.dumps(self.calls))
 
     def test_opt_ins_are_independent_and_raw_is_notion_only(self):
         self.customer()
@@ -162,6 +192,236 @@ class CloudTest(unittest.TestCase):
             self.assertIn(allowed, text)
         for secret in ('private-chat', 'private-post', 'private-evidence'):
             self.assertNotIn(secret, text)
+
+    def test_clean_legacy_page_gets_one_managed_block_and_incremental_refresh(self):
+        code = self.customer()
+        self.raw()
+        self.execute("UPDATE customers SET notion_page_id='old', notion_dirty=0")
+        self.execute("UPDATE moments SET content=content||' wxid_other_person'")
+        for bid, title in [('manual', '🔄 CRM 自动更新 · 仿写'), ('legacy', '💬 最近微信沟通实录')]:
+            self.blocks[bid] = {'id': bid, 'type': 'paragraph', 'parent': {'type': 'page_id', 'page_id': 'old'},
+                                'paragraph': {'rich_text': [{'text': {'content': title}}]}}
+        original = deepcopy(self.blocks)
+        crm_db.set_settings(self.conn, {'cloud_include_persona': '1', 'cloud_include_raw': '1'})
+        self.synced(cloud.sync_notion(self.path), 1, 0)
+        self.assertEqual(self.block_writes(), [('PATCH', 'old/children')])
+        state = self.conn.execute('SELECT page_id,block_id,customer_code FROM notion_customer_blocks').fetchone()
+        self.assertEqual(tuple(state), ('old', 'block2', code))
+        text = json.dumps(self.blocks['block2'])
+        for value in ('private-chat', 'private-post', 'private-persona', 'private-insight', code):
+            self.assertIn(value, text)
+        for value in (WX, 'wxid_other_person', 'demo-chat', 'demo-post'):
+            self.assertNotIn(value, text)
+        self.calls.clear()
+        self.synced(cloud.sync_notion(self.path), 0, 0)
+        self.assertFalse(any('/blocks/' in url or '/pages' in url for _, url, _ in self.calls))
+        # 不依赖客户 dirty：仅原文变化也会触发，超长消息不会挤掉后面的消息。
+        self.execute("UPDATE messages SET content=? WHERE is_demo=0", ('🙂' * 3000,))
+        self.execute("UPDATE moments SET content='new-post' WHERE is_demo=0")
+        self.execute("""INSERT INTO messages(wxid,msg_uid,create_time,time_text,direction,msg_type,content,created_at)
+                        VALUES (?, 'next', 2, 't', 'me', 'text', 'new-chat', 't')""", (WX,))
+        self.synced(cloud.sync_notion(self.path), 1, 0)
+        self.assertEqual(self.block_writes(), [('PATCH', 'block2')])
+        rich = self.blocks['block2']['paragraph']['rich_text']
+        self.assertTrue(all(len(r['text']['content'].encode('utf-16-le')) <= 4000 for r in rich))
+        self.assertIn('new-post', json.dumps(rich))
+        self.assertIn('new-chat', json.dumps(rich))
+        self.calls.clear()
+        self.execute("UPDATE customers SET persona_summary='new-persona'")
+        self.synced(cloud.sync_notion(self.path), 1, 0)
+        self.assertEqual(self.block_writes(), [('PATCH', 'block2')])
+        self.assertIn('new-persona', json.dumps(self.blocks['block2']))
+        self.assertEqual({k: self.blocks[k] for k in original}, original)
+        self.assertEqual(len(self.blocks), 3)
+
+    def test_new_page_reuses_block_across_independent_opt_ins_and_revocation(self):
+        self.customer()
+        self.raw()
+        crm_db.set_settings(self.conn, {'cloud_include_persona': '1'})
+        self.synced(cloud.sync_notion(self.path), 1, 0)
+        pid = self.conn.execute('SELECT notion_page_id FROM customers').fetchone()[0]
+        self.assertEqual(self.block_writes(), [('PATCH', pid + '/children')])
+        self.assertNotIn('children', next(b for _, url, b in self.calls if url.endswith('/pages')))
+        self.assertIn('private-persona', json.dumps(self.blocks))
+        for secret in (WX, 'private-chat', 'private-post'):
+            self.assertNotIn(secret, json.dumps(self.calls))
+        self.calls.clear()
+        crm_db.set_settings(self.conn, {'cloud_include_persona': '0', 'cloud_include_raw': '1'})
+        self.synced(cloud.sync_notion(self.path), 1, 0)
+        self.assertEqual(self.block_writes(), [('PATCH', 'block0')])
+        for secret in (WX, 'private-tag', 'private-persona', 'private-insight', 'private-notes'):
+            self.assertNotIn(secret, json.dumps(self.calls))
+        self.assertIn('private-chat', json.dumps(self.blocks))
+        self.calls.clear()
+        crm_db.set_settings(self.conn, {'cloud_include_persona': '1', 'cloud_include_raw': '0'})
+        self.synced(cloud.sync_notion(self.path), 1, 0)
+        self.assertEqual(self.block_writes(), [('PATCH', 'block0')])
+        self.assertNotIn('private-chat', json.dumps(self.calls))
+        self.assertNotIn('private-post', json.dumps(self.calls))
+        self.calls.clear()
+        crm_db.set_settings(self.conn, {'cloud_include_persona': '0'})
+        self.execute("UPDATE customers SET persona_summary='private-revoked'")
+        self.synced(cloud.sync_notion(self.path), 1, 0)
+        self.assertFalse(any('/blocks/' in url for _, url, _ in self.calls))
+        self.assertNotIn('private-', json.dumps(self.calls))
+        self.assertEqual(len(self.blocks), 1)
+
+    def test_failed_append_keeps_page_and_patch_retry_keeps_block(self):
+        self.customer()
+        self.raw()
+        crm_db.set_settings(self.conn, {'cloud_include_raw': '1'})
+
+        def timeout(method, url, body):
+            if method == 'PATCH' and '/blocks/' in url:
+                raise TimeoutError('mock timeout')
+        self.hook = timeout
+        self.failed(cloud.sync_notion(self.path))
+        pid, dirty = self.conn.execute('SELECT notion_page_id, notion_dirty FROM customers').fetchone()
+        self.assertTrue(pid)
+        self.assertEqual(dirty, 1)
+        self.assertNotIn('notion_last_sync_at', crm_db.get_settings(self.conn))
+        self.calls.clear()
+        self.hook = None
+        self.synced(cloud.sync_notion(self.path), 1, 0)
+        self.assertEqual(self.block_writes(), [('PATCH', pid + '/children')])
+        self.assertFalse(any(url.endswith('/pages') for _, url, _ in self.calls))
+        self.execute("UPDATE moments SET content='only-raw-change'")
+        self.hook = timeout
+        self.failed(cloud.sync_notion(self.path))
+        self.assertEqual(self.conn.execute('SELECT notion_dirty FROM customers').fetchone()[0], 1)
+        self.calls.clear()
+        self.hook = None
+        self.synced(cloud.sync_notion(self.path), 1, 0)
+        self.assertEqual(self.block_writes(), [('PATCH', 'block0')])
+        self.assertIn('only-raw-change', json.dumps(self.blocks))
+        self.assertEqual(len(self.blocks), 1)
+
+    def test_lost_block_receipts_recover_without_duplicate_or_resending_revoked_data(self):
+        self.customer()
+        self.raw()
+        crm_db.set_settings(self.conn, {'cloud_include_raw': '1'})
+
+        def lost(method, url, body):
+            if method == 'PATCH' and '/blocks/' in url:
+                self.block_http(method, url, body)
+                raise TimeoutError('lost acknowledgement')
+        self.hook = lost
+        self.failed(cloud.sync_notion(self.path))
+        self.assertEqual(len(self.blocks), 1)
+        self.calls.clear()
+        crm_db.set_settings(self.conn, {'cloud_include_raw': '0', 'cloud_include_persona': '1'})
+
+        def paged(method, url, body):
+            if '/children?' in url and 'start_cursor=' not in url:
+                return {'results': [{'type': 'quote', 'id': 'manual'}], 'has_more': True, 'next_cursor': 'next'}
+            return lost(method, url, body)
+        self.hook = paged
+        self.failed(cloud.sync_notion(self.path))
+        self.assertTrue(any('start_cursor=next' in url for _, url, _ in self.calls))
+        self.assertEqual(self.block_writes(), [('PATCH', 'block0')])
+        self.assertNotIn('private-chat', json.dumps(self.calls))
+        self.calls.clear()
+        self.hook = None
+        self.synced(cloud.sync_notion(self.path), 1, 0)
+        self.assertEqual(self.block_writes(), [])
+        self.assertEqual(len(self.blocks), 1)
+        self.assertIn('private-persona', json.dumps(self.blocks))
+        self.assertNotIn('private-chat', json.dumps(self.blocks))
+
+    def test_moved_edited_or_unverifiable_blocks_are_never_replaced(self):
+        self.customer()
+        crm_db.set_settings(self.conn, {'cloud_include_persona': '1'})
+        self.synced(cloud.sync_notion(self.path), 1, 0)
+        self.execute("UPDATE customers SET persona_summary='replacement'")
+        original = deepcopy(self.blocks['block0'])
+        for change in ({'parent': {'type': 'page_id', 'page_id': 'other'}}, {'id': 'manual'},
+                       {'archived': True}, {'last_edited_by': {'id': 'human'}}, {'created_by': {'id': 'human'}},
+                       {'paragraph': {'rich_text': [{'text': {'content': 'manual'}}]}}, {}):
+            with self.subTest(change=change):
+                self.blocks['block0'] = {**deepcopy(original), **change}
+                if not change:
+                    self.blocks['block0']['paragraph']['rich_text'][0]['text']['content'] += 'manual edit'
+                self.calls.clear()
+                self.failed(cloud.sync_notion(self.path))
+                self.assertEqual(self.block_writes(), [])
+                self.assertEqual(self.conn.execute('SELECT notion_dirty FROM customers').fetchone()[0], 1)
+        self.blocks['block0'] = original
+        self.execute("UPDATE notion_customer_blocks SET customer_code='other'")
+        self.failed(cloud.sync_notion(self.path))
+        self.assertEqual(self.block_writes(), [])
+
+    def test_new_page_and_block_receipts_survive_inflight_changes(self):
+        self.customer()
+        self.raw()
+        crm_db.set_settings(self.conn, {'cloud_include_raw': '1'})
+
+        def revoke(method, url, body):
+            if url.endswith('/pages'):
+                crm_db.set_settings(self.conn, {'cloud_include_raw': '0'})
+        self.hook = revoke
+        self.failed(cloud.sync_notion(self.path))
+        pid, dirty = self.conn.execute('SELECT notion_page_id, notion_dirty FROM customers').fetchone()
+        self.assertTrue(pid)
+        self.assertEqual(dirty, 1)
+        self.assertEqual(self.block_writes(), [])
+        self.assertNotIn('private-chat', json.dumps(self.calls))
+        crm_db.set_settings(self.conn, {'cloud_include_raw': '1'})
+
+        def edit(method, url, body):
+            if url.endswith('/children'):
+                self.execute("UPDATE messages SET content='newer-text'")
+        self.hook = edit
+        self.failed(cloud.sync_notion(self.path))
+        self.assertEqual(self.block_writes(), [('PATCH', pid + '/children')])
+        self.assertEqual(self.conn.execute('SELECT notion_dirty FROM customers').fetchone()[0], 1)
+        self.hook = None
+        self.synced(cloud.sync_notion(self.path), 1, 0)
+        self.assertEqual(self.block_writes()[-1], ('PATCH', 'block0'))
+        self.assertIn('newer-text', json.dumps(self.blocks))
+        self.assertEqual(sum(url.endswith('/pages') for _, url, _ in self.calls), 1)
+        self.assertEqual(len(self.blocks), 1)
+
+    def test_wrong_database_or_shared_customer_page_cannot_receive_body(self):
+        self.customer()
+        self.raw()
+        crm_db.set_settings(self.conn, {'cloud_include_raw': '1'})
+        self.execute("UPDATE customers SET notion_page_id='old'")
+
+        def wrong_parent(method, url, body):
+            if url.endswith('/pages/old'):
+                return {'id': 'old', 'last_edited_by': {'id': 'bot'},
+                        'parent': {'type': 'database_id', 'database_id': 'other'}}
+        self.hook = wrong_parent
+        self.failed(cloud.sync_notion(self.path))
+        self.assertEqual(self.block_writes(), [])
+        self.hook = None
+        self.calls.clear()
+        self.customer('second')
+        self.execute("UPDATE customers SET notion_page_id='old'")
+        self.failed(cloud.sync_notion(self.path))
+        self.assertTrue(all(url.endswith('/query') for _, url, _ in self.calls))
+        self.assertEqual(self.conn.execute('SELECT sum(notion_dirty) FROM customers').fetchone()[0], 2)
+
+    def test_body_rechecks_privacy_role_revision_and_raw_snapshot(self):
+        self.customer()
+        self.raw()
+        crm_db.set_settings(self.conn, {'cloud_include_raw': '1'})
+        self.synced(cloud.sync_notion(self.path), 1, 0)
+        self.execute("UPDATE messages SET content='unsent'")
+        for sql in ("UPDATE customers SET customer_name='different'", "UPDATE moments SET content='changed'",
+                    "UPDATE app_settings SET value='0' WHERE key='cloud_include_raw'", "UPDATE customers SET role='ignored'"):
+            with self.subTest(sql=sql):
+                def race(method, url, body):
+                    if method == 'GET' and url.endswith('/block0'):
+                        self.execute(sql)
+                self.hook = race
+                self.calls.clear()
+                self.failed(cloud.sync_notion(self.path))
+                self.assertEqual(self.block_writes(), [])
+                self.assertNotIn('unsent', json.dumps(self.calls))
+                self.assertEqual(self.conn.execute('SELECT notion_dirty FROM customers').fetchone()[0], 1)
+                crm_db.set_settings(self.conn, {'cloud_include_raw': '1'})
+        self.synced(cloud.sync_notion(self.path, force_all=True), 0, 0)
 
     def test_excluded_and_demo_survive_rebinding_and_force(self):
         for i, role in enumerate(('pending', 'colleague', 'ignored', 'unknown', 'customer')):
@@ -366,16 +626,29 @@ class CloudTest(unittest.TestCase):
         self.customer()
         ctx = multiprocessing.get_context('spawn')
         ready, requested, results = ctx.Event(), ctx.Event(), ctx.Queue()
+        self.addCleanup(results.join_thread)
+        self.addCleanup(results.close)
         proc = ctx.Process(target=_second_process, args=(self.path, ready, requested, results))
+        def cleanup_worker():
+            proc.join(5)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(5)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
+            proc.close()
+
         with cloud._cloud_db(self.path):
             proc.start()
-            self.addCleanup(proc.join, 5)
-            self.assertTrue(ready.wait(10))
+            self.addCleanup(cleanup_worker)
+            # Windows spawn may import the suite from a slow network/WSL mount.
+            self.assertTrue(ready.wait(60), '同步子进程启动超时')
             self.assertFalse(requested.wait(0.25))
             # 模拟第一个同步的回执；进程锁不影响本地 CRM 编辑。
             self.execute("UPDATE customers SET feishu_dirty=0, feishu_record_id='already-created'")
-        self.synced(results.get(timeout=10), 0, 0)
-        proc.join(5)
+        self.synced(results.get(timeout=30), 0, 0)
+        proc.join(15)
         self.assertEqual(proc.exitcode, 0)
 
 

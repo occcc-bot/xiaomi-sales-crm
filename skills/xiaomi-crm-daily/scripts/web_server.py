@@ -378,9 +378,16 @@ class CrmRequestHandler(BaseHTTPRequestHandler):
         return None
 
     def _change(self, path: str, body: dict[str, Any]) -> dict[str, Any] | None:
-        if self.demo_only and path.startswith(('/api/cloud/', '/api/settings')):
+        if self.demo_only and path.startswith(('/api/inbox/', '/api/cloud/', '/api/settings')):
             raise ApiError('独立演示模式不连接真实服务，不保存设置')
         if self.command == "POST":
+            if path == '/api/inbox/sync':
+                # No path from the HTTP request: only the configured CRM inbox is visible here.
+                import sync_wechat
+                summary = sync_wechat.sync_inbox(db=self.db_path)
+                if not summary['success']:
+                    raise ApiError(f"收件箱有未处理文件，已导入 {summary['messages_inserted']} 条。请检查文件格式与附件后重试。", 422)
+                return {k:v for k,v in summary.items() if k != 'errors'}
             if path == "/api/tasks":
                 return self._handle_create_task(body)
             if path == "/api/triage/batch":

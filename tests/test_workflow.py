@@ -134,6 +134,56 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(out['snapshot']['status'],'success')
         self.assertTrue(Path(out['report']).is_file())
 
+    @contextlib.contextmanager
+    def assert_connections_closed(self):
+        # Hold strong references, so a passing test never depends on destructor/GC timing.
+        handles = []
+        real_connect = sqlite3.connect
+
+        def tracked(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            handles.append(conn)
+            self.addCleanup(conn.close)
+            return conn
+
+        with patch.object(sqlite3, 'connect', side_effect=tracked):
+            yield
+        self.assertTrue(handles)
+        for handle in handles:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                handle.execute('SELECT 1')
+
+    def test_rollback_closes_archive_and_advice(self):
+        self.add_msg('persist')
+        p = dict(self.take(), customer_name='不应提交', archived_message_ids=[])
+        with self.assert_connections_closed():
+            with self.assertRaises(ValueError):
+                self.cli('apply-archive', payload={'profiles':[p]})
+            with self.assertRaises(ValueError):
+                self.cli('apply-advice', payload={'tasks':[{'wxid':'a','status':'未知'}]})
+            with self.assertRaises(ValueError):
+                self.cli('pending-archive', '--limit', '0')
+        self.assertEqual(self.c.execute('SELECT customer_name FROM customers').fetchone()[0], '张先生')
+
+    def test_duplicate_run_and_invalid_finish_close_handles(self):
+        with self.assert_connections_closed():
+            self.cli('run-start')
+            with self.assertRaises(ValueError):
+                self.cli('run-start')
+            with self.assertRaises(ValueError):
+                self.cli('run-finish', '--run-id', 'expired', '--status', 'failed')
+
+    def test_failed_schema_open_closes_handle(self):
+        with self.assert_connections_closed(), patch.object(db.workflow, 'migrate', side_effect=RuntimeError('migration')):
+            with self.assertRaises(RuntimeError):
+                db.connect_db(self.path.with_name('broken.db'))
+
+    def test_backup_destination_failure_closes_source(self):
+        with self.assert_connections_closed(), patch.object(db.workflow, 'uuid') as ids:
+            ids.uuid4.return_value.hex = 'unavailable/folder'
+            with self.assertRaises(sqlite3.OperationalError):
+                db.workflow.backup(self.path)
+
     def test_legacy_migration_and_revision(self):
         path = self.path.with_name('old.db')
         old = sqlite3.connect(path)

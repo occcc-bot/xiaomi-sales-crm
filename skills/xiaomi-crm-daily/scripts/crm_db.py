@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import datetime as dt
 import hashlib
 import json
@@ -266,15 +267,19 @@ def _ensure_migrations(conn: sqlite3.Connection) -> None:
 def connect_db(db_path: pathlib.Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=15.0)
-    conn.row_factory = sqlite3.Row
-    legacy = conn.execute('PRAGMA user_version').fetchone()[0] < 2
-    if legacy and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='customers'").fetchone():
-        workflow.backup(db_path)
-    conn.executescript(SCHEMA_SQL)
-    if legacy:
-        _ensure_migrations(conn)
-        workflow.migrate(conn)
-        conn.execute('PRAGMA user_version=2')
+    try:
+        conn.row_factory = sqlite3.Row
+        legacy = conn.execute('PRAGMA user_version').fetchone()[0] < 2
+        if legacy and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='customers'").fetchone():
+            workflow.backup(db_path)
+        conn.executescript(SCHEMA_SQL)
+        if legacy:
+            _ensure_migrations(conn)
+            workflow.migrate(conn)
+            conn.execute('PRAGMA user_version=2')
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -297,12 +302,10 @@ def set_settings(conn: sqlite3.Connection, updates: dict[str, Any]) -> None:
 
 def maybe_auto_cloud_push(db_path: pathlib.Path, *, finishing: bool = False) -> dict[str, Any]:
     """若设置中开启了 Notion / 飞书自动推送，在归档或参谋写入后自动触发增量推送。"""
-    conn = connect_db(db_path)
-    cfg = get_settings(conn)
-    if conn.execute("SELECT 1 FROM workflow_runs WHERE status='running' AND started_at>=datetime('now','localtime','-4 hours')").fetchone() and not finishing:
-        conn.close()
-        return {'deferred': True}
-    conn.close()
+    with closing(connect_db(db_path)) as conn:
+        cfg = get_settings(conn)
+        if conn.execute("SELECT 1 FROM workflow_runs WHERE status='running' AND started_at>=datetime('now','localtime','-4 hours')").fetchone() and not finishing:
+            return {'deferred': True}
     results: dict[str, Any] = {}
     for channel in ('notion', 'feishu'):
         if cfg.get(channel + '_auto_push') != '1':
@@ -422,7 +425,6 @@ def query_view(conn: sqlite3.Connection, view: str, search: str = "") -> list[di
 
 def seed_demo_data(db_path: pathlib.Path) -> dict[str, Any]:
     """生成一套贴近真实小米汽车门店场景的演示数据（5 位客户 + 1 位同事 + 可播放 WAV 语音 + 朋友圈 + 跟进任务）。"""
-    conn = connect_db(db_path)
     crm_home = db_path.parent
     voice_dir = crm_home / "media" / "voices" / "demo_zhang"
     voice_dir.mkdir(parents=True, exist_ok=True)
@@ -711,7 +713,8 @@ def seed_demo_data(db_path: pathlib.Path) -> dict[str, Any]:
         },
     ]
 
-    with conn:
+
+    with closing(connect_db(db_path)) as conn, conn:
         conn.execute('BEGIN IMMEDIATE')
         if conn.execute("SELECT 1 FROM customers WHERE is_demo=0 AND wxid GLOB 'demo_wxid_*'").fetchone():
             raise ValueError('真实客户使用了演示编号，不可加载演示数据')
@@ -828,67 +831,62 @@ def seed_demo_data(db_path: pathlib.Path) -> dict[str, Any]:
                 VALUES(?,'sales',?,?,?,?,?,?)''', (wxid,content,today+' '+hours,mid,text,ts_now,ts_now)).lastrowid
             conn.execute("""UPDATE followup_tasks SET source='rule',task_key=?,task_type='承诺',followup_time_label=?
                 WHERE wxid=? AND is_demo=1 AND suggested_action=?""", (f'commitment:{cid}',hours,wxid,task))
-    conn.close()
     return {"success": True, "seeded_customers": 5, "seeded_colleagues": 1, "seeded_tasks": len(demo_tasks)}
 
 
 def clear_demo_data(db_path: pathlib.Path) -> dict[str, Any]:
-    conn = connect_db(db_path)
-    with conn:
+    with closing(connect_db(db_path)) as conn, conn:
         t_del = conn.execute("DELETE FROM followup_tasks WHERE is_demo = 1").rowcount
         conn.execute("DELETE FROM messages WHERE is_demo = 1")
         conn.execute("DELETE FROM moments WHERE is_demo = 1")
         c_del = conn.execute("DELETE FROM customers WHERE is_demo = 1").rowcount
-    conn.close()
     return {"success": True, "deleted_customers": c_del, "deleted_tasks": t_del}
 
 
 def cmd_init(args: argparse.Namespace) -> None:
     db_path = resolve_db_path(args.db)
-    conn = connect_db(db_path)
-    conn.close()
+    with closing(connect_db(db_path)) as conn:
+        pass
     print(json.dumps({"success": True, "db": str(db_path)}, ensure_ascii=False))
 
 
 def cmd_status(args: argparse.Namespace) -> None:
     db_path = resolve_db_path(args.db)
-    conn = connect_db(db_path)
-    stats = {
-        "db": str(db_path),
-        "customers_total": conn.execute("SELECT COUNT(*) FROM customers WHERE role = 'customer'").fetchone()[0],
-        "pending_triage_total": conn.execute("SELECT COUNT(*) FROM customers WHERE role IN ('pending', 'unknown')").fetchone()[0],
-        "colleagues_total": conn.execute("SELECT COUNT(*) FROM customers WHERE role = 'colleague'").fetchone()[0],
-        "ignored_total": conn.execute("SELECT COUNT(*) FROM customers WHERE role = 'ignored'").fetchone()[0],
-        "messages_total": conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0],
-        "messages_unarchived": conn.execute("SELECT COUNT(*) FROM messages JOIN customers USING(wxid) WHERE archived=0 AND role NOT IN ('colleague','ignored')").fetchone()[0],
-        "voices_pending_transcript": conn.execute(
-            "SELECT COUNT(*) FROM messages WHERE voice_transcribed = 0 AND voice_wav_path != ''"
-        ).fetchone()[0],
-        "moments_total": conn.execute("SELECT COUNT(*) FROM moments").fetchone()[0],
-        "moments_unarchived": conn.execute("SELECT COUNT(*) FROM moments WHERE archived = 0").fetchone()[0],
-        "open_followup_tasks": conn.execute("SELECT COUNT(*) FROM followup_tasks JOIN customers USING(wxid) WHERE status='待处理' AND role='customer'").fetchone()[0],
-    }
-    stats['workflow'] = workflow_summary(conn)
-    conn.close()
+    with closing(connect_db(db_path)) as conn:
+        stats = {
+            "db": str(db_path),
+            "customers_total": conn.execute("SELECT COUNT(*) FROM customers WHERE role = 'customer'").fetchone()[0],
+            "pending_triage_total": conn.execute("SELECT COUNT(*) FROM customers WHERE role IN ('pending', 'unknown')").fetchone()[0],
+            "colleagues_total": conn.execute("SELECT COUNT(*) FROM customers WHERE role = 'colleague'").fetchone()[0],
+            "ignored_total": conn.execute("SELECT COUNT(*) FROM customers WHERE role = 'ignored'").fetchone()[0],
+            "messages_total": conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0],
+            "messages_unarchived": conn.execute("SELECT COUNT(*) FROM messages JOIN customers USING(wxid) WHERE archived=0 AND role NOT IN ('colleague','ignored')").fetchone()[0],
+            "voices_pending_transcript": conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE voice_transcribed = 0 AND voice_wav_path != ''"
+            ).fetchone()[0],
+            "moments_total": conn.execute("SELECT COUNT(*) FROM moments").fetchone()[0],
+            "moments_unarchived": conn.execute("SELECT COUNT(*) FROM moments WHERE archived = 0").fetchone()[0],
+            "open_followup_tasks": conn.execute("SELECT COUNT(*) FROM followup_tasks JOIN customers USING(wxid) WHERE status='待处理' AND role='customer'").fetchone()[0],
+        }
+        stats['workflow'] = workflow_summary(conn)
     print(json.dumps({'success': True, 'stats': stats}, ensure_ascii=False, indent=2))
 
 
 def cmd_pending_voices(args: argparse.Namespace) -> None:
     db_path = resolve_db_path(args.db)
-    conn = connect_db(db_path)
-    rows = conn.execute(
-        """
-        SELECT m.id, m.wxid, c.wx_remark, c.wx_nickname, m.time_text, m.direction, m.voice_wav_path
-          FROM messages m
-          LEFT JOIN customers c ON c.wxid = m.wxid
-         WHERE m.voice_transcribed = 0 AND m.voice_wav_path != '' AND m.msg_type='voice'
-           AND c.role NOT IN ('ignored','colleague') AND c.is_demo=0 AND m.is_demo=0
-         ORDER BY m.create_time ASC
-         LIMIT ?
-        """,
-        (args.limit,),
-    ).fetchall()
-    conn.close()
+    with closing(connect_db(db_path)) as conn:
+        rows = conn.execute(
+            """
+            SELECT m.id, m.wxid, c.wx_remark, c.wx_nickname, m.time_text, m.direction, m.voice_wav_path
+              FROM messages m
+              LEFT JOIN customers c ON c.wxid = m.wxid
+             WHERE m.voice_transcribed = 0 AND m.voice_wav_path != '' AND m.msg_type='voice'
+               AND c.role NOT IN ('ignored','colleague') AND c.is_demo=0 AND m.is_demo=0
+             ORDER BY m.create_time ASC
+             LIMIT ?
+            """,
+            (args.limit,),
+        ).fetchall()
     items = [dict(r) for r in rows]
     print(json.dumps({"success": True, "count": len(items), "voices": items}, ensure_ascii=False, indent=2))
 
@@ -897,22 +895,21 @@ def cmd_save_transcripts(args: argparse.Namespace) -> None:
     payload = read_json_input(args.file)
     items = payload.get("transcripts", payload) if isinstance(payload, dict) else payload
     db_path = resolve_db_path(args.db)
-    conn = connect_db(db_path)
-    updated = 0
-    with conn:
-        for item in items:
-            msg_id = int(item["id"])
-            text = str(item.get("transcript") or "").strip()
-            formatted = f"[语音转写] {text}" if text else "[语音消息·无法识别或空白]"
-            cur = conn.execute(
-                """UPDATE messages SET content = ?, voice_transcribed = 1, archived=0
-                   WHERE id = ? AND msg_type='voice' AND (voice_transcribed=0 OR content != ?)""",
-                (formatted, msg_id, formatted),
-            )
-            if cur.rowcount:
-                conn.execute('DELETE FROM archive_batches WHERE wxid=(SELECT wxid FROM messages WHERE id=?)', (msg_id,))
-            updated += cur.rowcount
-    conn.close()
+    with closing(connect_db(db_path)) as conn:
+        updated = 0
+        with conn:
+            for item in items:
+                msg_id = int(item["id"])
+                text = str(item.get("transcript") or "").strip()
+                formatted = f"[语音转写] {text}" if text else "[语音消息·无法识别或空白]"
+                cur = conn.execute(
+                    """UPDATE messages SET content = ?, voice_transcribed = 1, archived=0
+                       WHERE id = ? AND msg_type='voice' AND (voice_transcribed=0 OR content != ?)""",
+                    (formatted, msg_id, formatted),
+                )
+                if cur.rowcount:
+                    conn.execute('DELETE FROM archive_batches WHERE wxid=(SELECT wxid FROM messages WHERE id=?)', (msg_id,))
+                updated += cur.rowcount
     print(json.dumps({"success": True, "updated": updated}, ensure_ascii=False))
 
 
@@ -923,81 +920,80 @@ def agent_profile(c):
 
 def cmd_pending_archive(args: argparse.Namespace) -> None:
     db_path = resolve_db_path(args.db)
-    conn = connect_db(db_path)
-    conn.execute('BEGIN IMMEDIATE')
-    conn.execute("DELETE FROM archive_batches WHERE created_at < datetime('now','localtime','-1 day')")
-    if not 1 <= args.limit <= 15:
-        raise ValueError('每次领取 1 至 15 名联系人')
-    wxids_rows = conn.execute(
-        """
-        SELECT DISTINCT c.wxid FROM customers c JOIN (
-            SELECT wxid FROM messages WHERE archived = 0 AND voice_transcribed=1 AND is_demo=0
-            UNION
-            SELECT wxid FROM moments WHERE archived = 0 AND is_demo=0
-        ) p USING(wxid) WHERE c.is_demo=0 AND c.role NOT IN ('ignored','colleague')
-        ORDER BY c.wxid LIMIT ?
-        """,
-        (args.limit,),
-    ).fetchall()
+    with closing(connect_db(db_path)) as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        conn.execute("DELETE FROM archive_batches WHERE created_at < datetime('now','localtime','-1 day')")
+        if not 1 <= args.limit <= 15:
+            raise ValueError('每次领取 1 至 15 名联系人')
+        wxids_rows = conn.execute(
+            """
+            SELECT DISTINCT c.wxid FROM customers c JOIN (
+                SELECT wxid FROM messages WHERE archived = 0 AND voice_transcribed=1 AND is_demo=0
+                UNION
+                SELECT wxid FROM moments WHERE archived = 0 AND is_demo=0
+            ) p USING(wxid) WHERE c.is_demo=0 AND c.role NOT IN ('ignored','colleague')
+            ORDER BY c.wxid LIMIT ?
+            """,
+            (args.limit,),
+        ).fetchall()
 
-    batches: list[dict[str, Any]] = []
-    for r in wxids_rows:
-        wxid = r["wxid"]
-        cust = row_to_dict(conn.execute("SELECT * FROM customers WHERE wxid = ?", (wxid,)).fetchone())
-        batch_id = uuid.uuid4().hex
+        batches: list[dict[str, Any]] = []
+        for r in wxids_rows:
+            wxid = r["wxid"]
+            cust = row_to_dict(conn.execute("SELECT * FROM customers WHERE wxid = ?", (wxid,)).fetchone())
+            batch_id = uuid.uuid4().hex
 
-        new_msgs = [
-            dict(m)
-            for m in conn.execute(
-                """
-                SELECT id, time_text, direction, msg_type, content, voice_wav_path, voice_transcribed, media_path
-                  FROM messages
-                 WHERE wxid = ? AND archived = 0 AND voice_transcribed=1 AND is_demo=0
-                 ORDER BY create_time ASC, id ASC LIMIT 80
-                """,
-                (wxid,),
-            ).fetchall()
-        ]
-        recent_history = [
-            dict(m)
-            for m in conn.execute(
-                """
-                SELECT time_text, direction, msg_type, content
-                  FROM messages
-                 WHERE wxid = ? AND archived = 1
-                 ORDER BY create_time DESC, id DESC
-                 LIMIT 8
-                """,
-                (wxid,),
-            ).fetchall()
-        ][::-1]
-        new_moments = [
-            dict(s)
-            for s in conn.execute(
-                """
-                SELECT id, time_text, content, comments_json, media_json
-                  FROM moments
-                 WHERE wxid = ? AND archived = 0 AND is_demo=0
-                 ORDER BY create_time ASC, id ASC LIMIT 10
-                """,
-                (wxid,),
-            ).fetchall()
-        ]
-        conn.execute('INSERT INTO archive_batches VALUES(?,?,?,?,?,?)',
-                     (batch_id, wxid, cust['revision'], json.dumps([m['id'] for m in new_msgs]),
-                      json.dumps([m['id'] for m in new_moments]), now_iso()))
-        batches.append(
-            {
-                "batch_id": batch_id,
-                "wxid": wxid,
-                "existing_profile": agent_profile(cust),
-                "recent_history_context": recent_history,
-                "new_messages": new_msgs,
-                "new_moments": new_moments,
-            }
-        )
-    conn.commit()
-    conn.close()
+            new_msgs = [
+                dict(m)
+                for m in conn.execute(
+                    """
+                    SELECT id, time_text, direction, msg_type, content, voice_wav_path, voice_transcribed, media_path
+                      FROM messages
+                     WHERE wxid = ? AND archived = 0 AND voice_transcribed=1 AND is_demo=0
+                     ORDER BY create_time ASC, id ASC LIMIT 80
+                    """,
+                    (wxid,),
+                ).fetchall()
+            ]
+            recent_history = [
+                dict(m)
+                for m in conn.execute(
+                    """
+                    SELECT time_text, direction, msg_type, content
+                      FROM messages
+                     WHERE wxid = ? AND archived = 1
+                     ORDER BY create_time DESC, id DESC
+                     LIMIT 8
+                    """,
+                    (wxid,),
+                ).fetchall()
+            ][::-1]
+            new_moments = [
+                dict(s)
+                for s in conn.execute(
+                    """
+                    SELECT id, time_text, content, comments_json, media_json
+                      FROM moments
+                     WHERE wxid = ? AND archived = 0 AND is_demo=0
+                     ORDER BY create_time ASC, id ASC LIMIT 10
+                    """,
+                    (wxid,),
+                ).fetchall()
+            ]
+            conn.execute('INSERT INTO archive_batches VALUES(?,?,?,?,?,?)',
+                         (batch_id, wxid, cust['revision'], json.dumps([m['id'] for m in new_msgs]),
+                          json.dumps([m['id'] for m in new_moments]), now_iso()))
+            batches.append(
+                {
+                    "batch_id": batch_id,
+                    "wxid": wxid,
+                    "existing_profile": agent_profile(cust),
+                    "recent_history_context": recent_history,
+                    "new_messages": new_msgs,
+                    "new_moments": new_moments,
+                }
+            )
+        conn.commit()
     print(json.dumps({"success": True, "count": len(batches), "contacts": batches}, ensure_ascii=False))
 
 
@@ -1005,141 +1001,139 @@ def cmd_apply_archive(args: argparse.Namespace) -> None:
     payload = read_json_input(args.file)
     profiles = payload.get("profiles", payload) if isinstance(payload, dict) else payload
     db_path = resolve_db_path(args.db)
-    conn = connect_db(db_path)
-    ts = now_iso()
-    upserted = 0
-    conn.execute('BEGIN IMMEDIATE')
-    with conn:
-        for p in profiles:
-            wxid = str(p['wxid']).strip()
-            existing = row_to_dict(conn.execute('SELECT * FROM customers WHERE wxid=?', (wxid,)).fetchone())
-            batch = conn.execute('SELECT * FROM archive_batches WHERE wxid=? AND batch_id=?',
-                                 (wxid, p.get('batch_id', ''))).fetchone()
-            if not existing or not batch or existing['revision'] != batch['revision'] or existing['is_demo'] or existing['role'] in ('ignored','colleague'):
-                raise ValueError('无有效归档批次或资料已变更，请重新领取')
-            locked = set(json.loads(existing['locked_fields']))
-            locked.update(('last_contact_at','last_contact_ts','wx_remark','wx_nickname','next_followup_at','next_followup_label','ai_suggestion'))
-            if existing['role'] == 'customer':
-                locked.add('role')
-            if p.get('role',existing['role']) not in ('customer','colleague','ignored','pending','unknown'):
-                raise ValueError('未知联系人角色')
-            if p.get('scheduled_test_drive_at'):
-                p['scheduled_test_drive_at'] = workflow.date_text(p['scheduled_test_drive_at'])
-            updates: dict[str, Any] = {}
-            for field in CUSTOMER_UPDATABLE_FIELDS:
-                if field not in locked and field in p and p[field] is not None:
-                    val = p[field]
-                    if isinstance(val, list):
-                        val = "、".join(str(x) for x in val if x)
-                    if val == "" and existing.get(field) and field not in ("scheduled_test_drive_at", "main_concerns"):
-                        continue
-                    updates[field] = val
+    with closing(connect_db(db_path)) as conn:
+        ts = now_iso()
+        upserted = 0
+        conn.execute('BEGIN IMMEDIATE')
+        with conn:
+            for p in profiles:
+                wxid = str(p['wxid']).strip()
+                existing = row_to_dict(conn.execute('SELECT * FROM customers WHERE wxid=?', (wxid,)).fetchone())
+                batch = conn.execute('SELECT * FROM archive_batches WHERE wxid=? AND batch_id=?',
+                                     (wxid, p.get('batch_id', ''))).fetchone()
+                if not existing or not batch or existing['revision'] != batch['revision'] or existing['is_demo'] or existing['role'] in ('ignored','colleague'):
+                    raise ValueError('无有效归档批次或资料已变更，请重新领取')
+                locked = set(json.loads(existing['locked_fields']))
+                locked.update(('last_contact_at','last_contact_ts','wx_remark','wx_nickname','next_followup_at','next_followup_label','ai_suggestion'))
+                if existing['role'] == 'customer':
+                    locked.add('role')
+                if p.get('role',existing['role']) not in ('customer','colleague','ignored','pending','unknown'):
+                    raise ValueError('未知联系人角色')
+                if p.get('scheduled_test_drive_at'):
+                    p['scheduled_test_drive_at'] = workflow.date_text(p['scheduled_test_drive_at'])
+                updates: dict[str, Any] = {}
+                for field in CUSTOMER_UPDATABLE_FIELDS:
+                    if field not in locked and field in p and p[field] is not None:
+                        val = p[field]
+                        if isinstance(val, list):
+                            val = "、".join(str(x) for x in val if x)
+                        if val == "" and existing.get(field) and field not in ("scheduled_test_drive_at", "main_concerns"):
+                            continue
+                        updates[field] = val
 
-            if not updates and not p.get('commitments') and p.get('reviewed_no_change') is not True:
-                raise ValueError('无画像更新时须显式确认 reviewed_no_change')
-            if updates:
-                updates["notion_dirty"] = 1
-                updates["feishu_dirty"] = 1
-                updates["updated_at"] = ts
-                cols = ", ".join(f"{k} = ?" for k in updates.keys())
-                conn.execute(f"UPDATE customers SET {cols} WHERE wxid = ?", [*updates.values(), wxid])
+                if not updates and not p.get('commitments') and p.get('reviewed_no_change') is not True:
+                    raise ValueError('无画像更新时须显式确认 reviewed_no_change')
+                if updates:
+                    updates["notion_dirty"] = 1
+                    updates["feishu_dirty"] = 1
+                    updates["updated_at"] = ts
+                    cols = ", ".join(f"{k} = ?" for k in updates.keys())
+                    conn.execute(f"UPDATE customers SET {cols} WHERE wxid = ?", [*updates.values(), wxid])
 
-            for kind in ('message', 'moment'):
-                offered = set(json.loads(batch[kind+'_ids']))
-                ids = set(p.get('archived_'+kind+'_ids', []))
-                if ids != offered:
-                    raise ValueError('归档确认必须与本次领取的消息及动态 ID 完全一致')
-                for record_id in ids:
-                    result = conn.execute(f'UPDATE {kind}s SET archived=1 WHERE wxid=? AND id=? AND archived=0', (wxid,record_id))
-                    if result.rowcount != 1:
-                        raise ValueError('批次已过期，请重新领取')
-            if updates.get('role',existing['role']) == 'customer':
-                for item in p.get('commitments', []):
-                    workflow.record_commitment(conn, wxid, item, json.loads(batch['message_ids']))
-            conn.execute('DELETE FROM archive_batches WHERE wxid=?', (wxid,))
-            refresh_contact_stats(conn, wxid)
-            upserted += 1
+                for kind in ('message', 'moment'):
+                    offered = set(json.loads(batch[kind+'_ids']))
+                    ids = set(p.get('archived_'+kind+'_ids', []))
+                    if ids != offered:
+                        raise ValueError('归档确认必须与本次领取的消息及动态 ID 完全一致')
+                    for record_id in ids:
+                        result = conn.execute(f'UPDATE {kind}s SET archived=1 WHERE wxid=? AND id=? AND archived=0', (wxid,record_id))
+                        if result.rowcount != 1:
+                            raise ValueError('批次已过期，请重新领取')
+                if updates.get('role',existing['role']) == 'customer':
+                    for item in p.get('commitments', []):
+                        workflow.record_commitment(conn, wxid, item, json.loads(batch['message_ids']))
+                conn.execute('DELETE FROM archive_batches WHERE wxid=?', (wxid,))
+                refresh_contact_stats(conn, wxid)
+                upserted += 1
 
-    conn.close()
     cloud_res = maybe_auto_cloud_push(db_path)
     print(json.dumps({"success": True, "upserted_profiles": upserted, "cloud_auto_push": cloud_res}, ensure_ascii=False))
 
 
 def cmd_advisor_context(args: argparse.Namespace) -> None:
     db_path = resolve_db_path(args.db)
-    conn = connect_db(db_path)
-    now_ts = int(dt.datetime.now().timestamp())
-    active_cutoff = now_ts - int(args.active_days * 86400)
-    stale_cutoff = now_ts - int(args.stale_days * 86400)
+    with closing(connect_db(db_path)) as conn:
+        now_ts = int(dt.datetime.now().timestamp())
+        active_cutoff = now_ts - int(args.active_days * 86400)
+        stale_cutoff = now_ts - int(args.stale_days * 86400)
 
-    tomorrow = (dt.date.today()+dt.timedelta(days=1)).isoformat()
-    limit = max(1, min(15, args.limit))
-    customers = conn.execute('''SELECT c.* FROM customers c WHERE c.role='customer' AND c.is_demo=0 AND c.wxid>?
-        AND (c.scheduled_test_drive_at BETWEEN ? AND ?
-          OR (c.next_followup_at != '' AND c.next_followup_at<=?)
-          OR EXISTS (SELECT 1 FROM commitments k WHERE k.wxid=c.wxid AND k.status='待履行' AND substr(k.due_at,1,10)<=?)
-          OR EXISTS (SELECT 1 FROM followup_tasks t WHERE t.wxid=c.wxid AND t.status='待处理' AND t.followup_date<=?)
-          OR (c.sales_stage NOT IN ('已交付','暂缓或战败') AND
-             (c.last_contact_ts>=? OR c.awaiting_reply_status='我方待回'
-              OR (c.last_contact_ts BETWEEN 1 AND ? AND c.intent_level IN ('S','A','B')))))
-        ORDER BY c.wxid LIMIT ?''', (args.after, today_str(), tomorrow, tomorrow, tomorrow, tomorrow,
-                                     active_cutoff, stale_cutoff, limit+1)).fetchall()
-    candidates: list[dict[str, Any]] = []
-    for customer in customers[:limit]:
-        c = dict(customer)
-        wxid = c['wxid']
+        tomorrow = (dt.date.today()+dt.timedelta(days=1)).isoformat()
+        limit = max(1, min(15, args.limit))
+        customers = conn.execute('''SELECT c.* FROM customers c WHERE c.role='customer' AND c.is_demo=0 AND c.wxid>?
+            AND (c.scheduled_test_drive_at BETWEEN ? AND ?
+              OR (c.next_followup_at != '' AND c.next_followup_at<=?)
+              OR EXISTS (SELECT 1 FROM commitments k WHERE k.wxid=c.wxid AND k.status='待履行' AND substr(k.due_at,1,10)<=?)
+              OR EXISTS (SELECT 1 FROM followup_tasks t WHERE t.wxid=c.wxid AND t.status='待处理' AND t.followup_date<=?)
+              OR (c.sales_stage NOT IN ('已交付','暂缓或战败') AND
+                 (c.last_contact_ts>=? OR c.awaiting_reply_status='我方待回'
+                  OR (c.last_contact_ts BETWEEN 1 AND ? AND c.intent_level IN ('S','A','B')))))
+            ORDER BY c.wxid LIMIT ?''', (args.after, today_str(), tomorrow, tomorrow, tomorrow, tomorrow,
+                                         active_cutoff, stale_cutoff, limit+1)).fetchall()
+        candidates: list[dict[str, Any]] = []
+        for customer in customers[:limit]:
+            c = dict(customer)
+            wxid = c['wxid']
 
-        open_tasks = [
-            dict(t)
-            for t in conn.execute(
-                """
-                SELECT id, source, task_key, is_locked, priority, suggested_action, followup_date, followup_time_label, status
-                  FROM followup_tasks
-                 WHERE wxid = ? AND status IN ('待处理', '暂缓')
-                 ORDER BY followup_date ASC
-                """,
-                (wxid,),
-            ).fetchall()
-        ]
-        recent_msgs = [
-            dict(m)
-            for m in conn.execute(
-                """
-                SELECT time_text, direction, msg_type, content
-                  FROM messages
-                 WHERE wxid = ?
-                 ORDER BY create_time DESC, id DESC
-                 LIMIT 12
-                """,
-                (wxid,),
-            ).fetchall()
-        ][::-1]
-        recent_moments = [
-            dict(s)
-            for s in conn.execute(
-                """
-                SELECT time_text, content, comments_json
-                  FROM moments
-                 WHERE wxid = ?
-                 ORDER BY create_time DESC, id DESC
-                 LIMIT 5
-                """,
-                (wxid,),
-            ).fetchall()
-        ]
-        days_since_contact = round((now_ts - c["last_contact_ts"]) / 86400, 1) if c["last_contact_ts"] > 0 else None
-        candidates.append(
-            {
-                "profile": agent_profile(c),
-                "commitments": get_commitments(conn, wxid),
-                "days_since_last_contact": days_since_contact,
-                "open_tasks": open_tasks,
-                "recent_messages": recent_msgs,
-                "recent_moments": recent_moments,
-            }
-        )
+            open_tasks = [
+                dict(t)
+                for t in conn.execute(
+                    """
+                    SELECT id, source, task_key, is_locked, priority, suggested_action, followup_date, followup_time_label, status
+                      FROM followup_tasks
+                     WHERE wxid = ? AND status IN ('待处理', '暂缓')
+                     ORDER BY followup_date ASC
+                    """,
+                    (wxid,),
+                ).fetchall()
+            ]
+            recent_msgs = [
+                dict(m)
+                for m in conn.execute(
+                    """
+                    SELECT time_text, direction, msg_type, content
+                      FROM messages
+                     WHERE wxid = ?
+                     ORDER BY create_time DESC, id DESC
+                     LIMIT 12
+                    """,
+                    (wxid,),
+                ).fetchall()
+            ][::-1]
+            recent_moments = [
+                dict(s)
+                for s in conn.execute(
+                    """
+                    SELECT time_text, content, comments_json
+                      FROM moments
+                     WHERE wxid = ?
+                     ORDER BY create_time DESC, id DESC
+                     LIMIT 5
+                    """,
+                    (wxid,),
+                ).fetchall()
+            ]
+            days_since_contact = round((now_ts - c["last_contact_ts"]) / 86400, 1) if c["last_contact_ts"] > 0 else None
+            candidates.append(
+                {
+                    "profile": agent_profile(c),
+                    "commitments": get_commitments(conn, wxid),
+                    "days_since_last_contact": days_since_contact,
+                    "open_tasks": open_tasks,
+                    "recent_messages": recent_msgs,
+                    "recent_moments": recent_moments,
+                }
+            )
 
-    conn.close()
     print(
         json.dumps(
             {
@@ -1222,48 +1216,47 @@ def cmd_apply_advice(args: argparse.Namespace) -> None:
     batch_date = workflow.date_text(payload.get('batch_date') or today_str())
     tasks = payload.get("tasks", [])
     db_path = resolve_db_path(args.db)
-    conn = connect_db(db_path)
-    ts = now_iso()
-    inserted = 0
-    changed = set()
-    conn.execute('BEGIN IMMEDIATE')
-    with conn:
-        for item in tasks:
-            wxid = str(item['wxid']).strip()
-            cust = conn.execute("SELECT * FROM customers WHERE wxid=? AND role='customer' AND is_demo=0", (wxid,)).fetchone()
-            if not cust or cust['sales_stage'] in ('已交付', '暂缓或战败'):
-                continue
-            cname = cust['customer_name'] or cust['wx_remark'] or cust['wx_nickname'] or cust['customer_code']
-            priority = str(item.get('priority') or '🟡 中').strip()
-            action = str(item.get('suggested_action') or '').strip()
-            f_date = workflow.date_text(item.get('followup_date') or batch_date)
-            f_label = str(item.get('followup_time_label') or f_date).strip()
-            status = str(item.get('status') or '待处理').strip()
-            confidence = str(item.get('ai_confidence') or '低').strip()
-            if not action or status not in ('待处理', '暂缓') or priority not in ('🔴 高','🟡 中','🟢 低') or confidence not in ('高','中','低'):
-                raise ValueError('建议缺少行动或状态、优先级、置信度不合法')
-            key = str(item.get('task_key') or '').strip() or hashlib.sha256(action.encode()).hexdigest()[:24]
-            # 同一事项原位更新；人工任务、完成记录及手动调整过的建议均不可被重建。
-            result = conn.execute('''INSERT INTO followup_tasks (
-                wxid,customer_name,source,task_key,task_type,priority,suggested_action,
-                followup_date,followup_time_label,status,suggested_script,trigger_reason,batch_date,
-                advice_confidence,created_at,updated_at) VALUES(?,?,'ai',?,?,?,?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(wxid,source,task_key) WHERE task_key != '' DO UPDATE SET
-                    customer_name=excluded.customer_name,priority=excluded.priority,suggested_action=excluded.suggested_action,
-                    followup_date=excluded.followup_date,followup_time_label=excluded.followup_time_label,
-                    status=excluded.status,suggested_script=excluded.suggested_script,trigger_reason=excluded.trigger_reason,
-                    batch_date=excluded.batch_date,advice_confidence=excluded.advice_confidence,updated_at=excluded.updated_at
-                WHERE followup_tasks.is_locked=0 AND followup_tasks.status IN ('待处理','暂缓')''',
-                (wxid,cname,key,str(item.get('task_type') or '跟进'),priority,action,f_date,f_label,status,
-                 str(item.get('suggested_script') or ''),str(item.get('trigger_reason') or ''),batch_date,confidence,ts,ts))
-            if result.rowcount:
-                changed.add(wxid)
-                inserted += 1
-        for wxid in changed:
-            refresh_next_followup(conn, wxid)
+    with closing(connect_db(db_path)) as conn:
+        ts = now_iso()
+        inserted = 0
+        changed = set()
+        conn.execute('BEGIN IMMEDIATE')
+        with conn:
+            for item in tasks:
+                wxid = str(item['wxid']).strip()
+                cust = conn.execute("SELECT * FROM customers WHERE wxid=? AND role='customer' AND is_demo=0", (wxid,)).fetchone()
+                if not cust or cust['sales_stage'] in ('已交付', '暂缓或战败'):
+                    continue
+                cname = cust['customer_name'] or cust['wx_remark'] or cust['wx_nickname'] or cust['customer_code']
+                priority = str(item.get('priority') or '🟡 中').strip()
+                action = str(item.get('suggested_action') or '').strip()
+                f_date = workflow.date_text(item.get('followup_date') or batch_date)
+                f_label = str(item.get('followup_time_label') or f_date).strip()
+                status = str(item.get('status') or '待处理').strip()
+                confidence = str(item.get('ai_confidence') or '低').strip()
+                if not action or status not in ('待处理', '暂缓') or priority not in ('🔴 高','🟡 中','🟢 低') or confidence not in ('高','中','低'):
+                    raise ValueError('建议缺少行动或状态、优先级、置信度不合法')
+                key = str(item.get('task_key') or '').strip() or hashlib.sha256(action.encode()).hexdigest()[:24]
+                # 同一事项原位更新；人工任务、完成记录及手动调整过的建议均不可被重建。
+                result = conn.execute('''INSERT INTO followup_tasks (
+                    wxid,customer_name,source,task_key,task_type,priority,suggested_action,
+                    followup_date,followup_time_label,status,suggested_script,trigger_reason,batch_date,
+                    advice_confidence,created_at,updated_at) VALUES(?,?,'ai',?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(wxid,source,task_key) WHERE task_key != '' DO UPDATE SET
+                        customer_name=excluded.customer_name,priority=excluded.priority,suggested_action=excluded.suggested_action,
+                        followup_date=excluded.followup_date,followup_time_label=excluded.followup_time_label,
+                        status=excluded.status,suggested_script=excluded.suggested_script,trigger_reason=excluded.trigger_reason,
+                        batch_date=excluded.batch_date,advice_confidence=excluded.advice_confidence,updated_at=excluded.updated_at
+                    WHERE followup_tasks.is_locked=0 AND followup_tasks.status IN ('待处理','暂缓')''',
+                    (wxid,cname,key,str(item.get('task_type') or '跟进'),priority,action,f_date,f_label,status,
+                     str(item.get('suggested_script') or ''),str(item.get('trigger_reason') or ''),batch_date,confidence,ts,ts))
+                if result.rowcount:
+                    changed.add(wxid)
+                    inserted += 1
+            for wxid in changed:
+                refresh_next_followup(conn, wxid)
 
-    report_path = render_daily_briefing(conn, batch_date)
-    conn.close()
+        report_path = render_daily_briefing(conn, batch_date)
     cloud_res = maybe_auto_cloud_push(db_path)
     print(
         json.dumps(
@@ -1310,9 +1303,8 @@ def cmd_workflow(args: argparse.Namespace) -> None:
 
 def cmd_views(args: argparse.Namespace) -> None:
     db_path = resolve_db_path(args.db)
-    conn = connect_db(db_path)
-    data = query_view(conn, args.view)
-    conn.close()
+    with closing(connect_db(db_path)) as conn:
+        data = query_view(conn, args.view)
     print(json.dumps({"success": True, "view": args.view, "count": len(data), "items": data}, ensure_ascii=False, indent=2))
 
 

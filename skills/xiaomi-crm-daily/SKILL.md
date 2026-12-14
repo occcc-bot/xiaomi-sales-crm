@@ -12,7 +12,7 @@ description: 小米汽车销售的本地每日工作流。处理获准的业务�
 ## 1. 开始与数据交接
 
 - `<DB> run-start`：备份数据库并取得 `run_id`，记录下来；若已有运行批次，不要继续或关闭别人的批次。每轮最迟在四小时内收尾。
-- 用户已有本地数据接入任务时，在其交接完成后读取本轮结果。不默认修改原有数据源、安装软件或处理登录凭据。若交接方式为已授权的 UTF-8 JSON、JSONL、CSV 文件，用 `<DB> import-file --file "<文件>"`。也可以直接处理 SQLite 中已有的待办数据。
+- 收件箱模式：在上游完成授权文件交接后，用 `python "<此技能目录>/scripts/sync_wechat.py"`，自定义目录附 `--inbox "<授权目录>"`。可处理 JSON/JSONL/CSV 和关联的 WAV、SILK 音频，不连接微信客户端。检查 `coverage`、`files_imported`、`files_failed`、`messages_inserted` 和 `voices_imported`。`empty` 或只有旧文件时必须核对实际交接时间，不可推断没有新增。文件级异常退出码 1，检查 JSON 后标 partial 或 failed，仍须收尾。单文件纯文本导入也可使用 `<DB> import-file --file "<文件>"`。若用户已独立处理交接，则读取本轮结果，不要重复操作。
 - 没有本轮数据覆盖确认、交接结果 `coverage=partial`、来源跳过、已知存在缺失或输出截断：记录为 `partial` 并说明原因。不要说“没有新客户”。仅现有库复盘时说明数据截至时间。若主数据源失败，直接以 `failed` 收尾。
 
 ## 2. 转写

@@ -170,7 +170,7 @@ input[type=checkbox] {width:16px;height:16px;flex-shrink:0;accent-color:#cb570b;
     <div class="row tools">
       <button id="demoFlag" class="tag demo" data-act="demo" hidden title="清除演示数据">演示数据</button>
       <button id="runBtn" class="ghost" data-act="status" title="查看运行状态与演示数据"><i class="dot" id="runDot"></i><span id="runLabel">运行状态</span><i data-icon="down"></i></button>
-      <button id="refreshBtn" class="btn" data-act="refresh" aria-label="刷新数据" title="刷新本地数据"><i data-icon="refresh"></i><span class="sync-copy">刷新数据</span></button>
+      <button id="refreshBtn" class="btn" data-act="inbox" aria-label="导入收件箱" title="导入 CRM 收件箱中的授权导出文件"><i data-icon="refresh"></i><span class="sync-copy">导入收件箱</span></button>
       <button class="icon-btn" data-act="cloud" title="同步设置 · 飞书与 Notion" aria-label="同步设置"><i data-icon="settings"></i></button>
     </div>
   </div>
@@ -243,7 +243,7 @@ input[type=checkbox] {width:16px;height:16px;flex-shrink:0;accent-color:#cb570b;
       <label class="check switch">客户画像<input id="cfg_cloud_include_persona" type="checkbox"></label>
       <label class="check switch">微信 ID（wxid）<input id="cfg_cloud_include_wxid" type="checkbox"></label>
     </div>
-    <p class="small" id="cloudScopeNote">聊天原文仅在 Notion 新建页面时写入，不会补写到已有页面。关闭开关不会清理已上传的数据。</p>
+    <p class="small" id="cloudScopeNote">开启后，Notion 新旧客户页会刷新「CRM 自动更新」专属段落。原文含最近 12 条消息和 5 条朋友圈。个人笔记请另起段落。关闭不等于清除历史副本。</p>
     <div class="cols">
       <section class="cloud-box box" data-provider="feishu">
         <div class="spread"><h3>飞书多维表格</h3><span class="tag" id="fsStatusTag"></span></div>
@@ -827,7 +827,7 @@ async function saveCloud(provider,action) {
   for(const key of cloudAuto) payload[key]=$('cfg_'+key).checked;
   for(const key of cloudScope) payload[key]=$('cfg_'+key).checked?'1':'0';
   const full=action==='full';
-  if(full && !await ask('全量刷新 Notion？',`将按当前设置重新推送所有已确认客户。${payload.cloud_include_raw==='1'?'聊天原文仅写入新建页面，不补写已有页面。':'不写入聊天原文，也不清理已上传的数据。'}`,'保存并刷新')) return;
+  if(full && !await ask('全量刷新 Notion？',`将按当前设置重新推送所有已确认客户。${payload.cloud_include_raw==='1'?'将刷新新旧页面中的 CRM 专属段落（含最近聊天和朋友圈原文）。':'不写入聊天原文，也不清理已上传的数据。'}`,'保存并刷新')) return;
   const controls=$$('#cloudModal button, #cloudModal input'); controls.forEach(el=>el.disabled=true);
   $('cloudModal').setAttribute('aria-busy','true');
   try {
@@ -867,6 +867,14 @@ const actions={
   saveProfile,triage:openTriage,dueList:openDueList,status:openStatus,demo:toggleDemo,
   cloud:async()=>{await cloudSettings();show('cloudModal');},saveCloud:()=>saveCloud(),
   refresh,
+  inbox:async()=>{
+    if(!await ask('导入收件箱？','读取 CRM 数据库同级 inbox 文件夹中的 JSON、JSONL 和 CSV。已导入的消息会跳过。此操作不连接微信，也不会启动 AI 分析。','导入')) return;
+    try {
+      const data=await api('/api/inbox/sync','POST',{});
+      partialCoverage=false; $('coverageWarning').hidden=true;
+      toast(data.coverage==='empty'?'收件箱为空，请先放入授权文件。':`新增 ${data.messages_inserted} 条消息，其中 ${data.voices_imported} 条语音。`);
+    } finally {await refresh();}
+  },
   dismissCoverage:()=>{$('coverageWarning').hidden=true;},
   copy:(_,row)=>copy(row.suggested_script,'话术已复制'),
   resetSearch:()=>{$('searchInput').value='';return loadItems();}

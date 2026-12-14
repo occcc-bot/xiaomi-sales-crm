@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Notion / 飞书增量同步。仅同步非演示客户；Notion 正文仅在建页时按授权写入。"""
+"""Notion / 飞书增量同步。仅同步非演示客户；按授权刷新 Notion 专属客户正文块。"""
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
+from contextvars import ContextVar
 import datetime as dt
+import hashlib
 import json
 import pathlib
 import re
+import secrets
 import sqlite3
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -31,7 +35,7 @@ UUID32_RE = re.compile(
 )
 FEISHU_BASE_RE = re.compile(r"/base/([A-Za-z0-9]+)")
 
-_SESSION = _requests.Session() if _requests is not None else None
+_SESSION = ContextVar('cloud_session', default=None)
 
 
 def extract_notion_id(raw: str) -> str:
@@ -67,21 +71,17 @@ def _http_json(
 
     for attempt in range(retries):
         try:
-            if _SESSION is not None:
-                resp = _SESSION.request(
-                    method=method.upper(),
-                    url=url,
-                    headers=req_headers,
-                    json=body,
-                    timeout=timeout,
-                )
-                if resp.status_code in (429, 502, 503, 504) and attempt + 1 < retries:
-                    wait_s = float(resp.headers.get("Retry-After") or (1.2 * (attempt + 1)))
-                    time.sleep(min(wait_s, 6.0))
-                    continue
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"HTTP {resp.status_code} ({url}): {resp.text[:500]}")
-                return resp.json() if resp.text.strip() else {}
+            session = _SESSION.get()
+            if session is not None:
+                with session.request(method=method.upper(), url=url, headers=req_headers,
+                                     json=body, timeout=timeout) as resp:
+                    if resp.status_code in (429, 502, 503, 504) and attempt + 1 < retries:
+                        wait_s = float(resp.headers.get("Retry-After") or (1.2 * (attempt + 1)))
+                        time.sleep(min(wait_s, 6.0))
+                        continue
+                    if resp.status_code >= 400:
+                        raise RuntimeError(f"HTTP {resp.status_code} ({url}): {resp.text[:500]}")
+                    return resp.json() if resp.text.strip() else {}
             else:
                 data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
                 req = urllib.request.Request(url, data=data, headers=req_headers, method=method.upper())
@@ -89,7 +89,8 @@ def _http_json(
                     raw = uresp.read().decode("utf-8")
                     return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="replace")
+            with closing(e):
+                err_body = e.read().decode("utf-8", errors="replace")
             if e.code in (429, 502, 503, 504) and attempt + 1 < retries:
                 time.sleep(1.2 * (attempt + 1))
                 continue
@@ -115,8 +116,12 @@ def _cloud_db(db_path: pathlib.Path):
     # 独立 SQLite 文件兼容 Windows/POSIX，连接关闭或进程退出自动释放锁。
     with closing(sqlite3.connect(str(path) + ".cloud.lock", timeout=120)) as lock:
         lock.execute("BEGIN IMMEDIATE")
-        with closing(crm_db.connect_db(path)) as conn:
-            yield conn
+        with closing(crm_db.connect_db(path)) as conn, (_requests.Session() if _requests else nullcontext()) as session:
+            token = _SESSION.set(session)
+            try:
+                yield conn
+            finally:
+                _SESSION.reset(token)
 
 
 _CUSTOMER = "role = 'customer' AND is_demo = 0"
@@ -176,14 +181,20 @@ def _privacy_changed(conn, cfg):
 
 
 def _push_rows(conn, cfg, channel, force_all, send, errors, skip_tasks=()):
-    """只预取主键。发送前复核资格；回执在短写事务内比较版本，不以秒级时间判新旧。"""
+    """只预取主键。发送前复核资格；回执在短写事务内比较版本和授权的正文快照。"""
     notion = channel == "notion"
     remote = "notion_page_id" if notion else "feishu_record_id"
     dirty = channel + "_dirty"
     counts = [0, 0]
     for task, table, pk, eligible in ((False, "customers", "wxid", _CUSTOMER),
                                       (True, "followup_tasks", "id", _TASK)):
-        where = "1" if force_all else f"{dirty} = 1"
+        # 朋友圈、语音转写等可独立变化，不一定触发 customers 的 revision/dirty。
+        bodies = notion and not task and any(cfg.get(k) == "1" for k in ("cloud_include_raw", "cloud_include_persona"))
+        if bodies:
+            _ensure_body_table(conn)
+            shared_pages = {r[0] for r in conn.execute("""SELECT notion_page_id FROM customers
+                WHERE notion_page_id != '' GROUP BY notion_page_id HAVING count(*) > 1""")}
+        where = "1" if force_all or bodies else f"{dirty} = 1"
         if notion and task:
             where += " OR status_dirty = 1"
         keys = conn.execute(f"SELECT {pk} FROM {table} WHERE {eligible} AND ({where}) ORDER BY {pk}").fetchall()
@@ -194,22 +205,34 @@ def _push_rows(conn, cfg, channel, force_all, send, errors, skip_tasks=()):
             if not row:
                 continue
             label = f"任务[{key}]" if task else f"客户[{row['customer_code'] or '未编号'}]"
-            version = _version(row, remote)
+
+            def matches(latest):
+                # 建页成功后 row 只回填远端 ID，业务版本仍是最初的快照。
+                return (latest and _version(latest, remote) == _version(row, remote)
+                        and not _privacy_changed(conn, cfg)
+                        and (not bodies or _customer_body(conn, cfg, row, data) == text))
 
             def check():
-                if _privacy_changed(conn, cfg):
-                    raise RuntimeError("隐私设置已变更，请重新同步")
-                latest = _current(conn, task, key)
-                if not latest or _version(latest, remote) != version:
-                    raise RuntimeError("发送前角色或版本已变更")
+                if not matches(_current(conn, task, key)):
+                    raise RuntimeError("发送前角色、版本、正文或隐私设置已变更")
 
             try:
                 data = _export_row(row, cfg, notion)
+                if bodies:
+                    if _privacy_changed(conn, cfg):
+                        raise RuntimeError("隐私设置已变更，请重新同步")
+                    if row[remote] in shared_pages:
+                        raise RuntimeError("多个客户关联同一 Notion 页面，无法确认归属")
+                    text = _customer_body(conn, cfg, row, data)
+                    if _body_changed(conn, row, text) or force_all:
+                        data['_notion_body'] = text
+                    elif not row[dirty]:
+                        continue
                 rid = send(task, data, row, check)
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
                     latest = _current(conn, task, key)
-                    matched = latest and _version(latest, remote) == version and not _privacy_changed(conn, cfg)
+                    matched = matches(latest)
                     if matched:
                         clear = ", status_dirty = 0" if notion and task else ""
                         conn.execute(f"UPDATE {table} SET {remote} = ?, {dirty} = 0{clear} WHERE {pk} = ?",
@@ -223,6 +246,11 @@ def _push_rows(conn, cfg, channel, force_all, send, errors, skip_tasks=()):
                     raise RuntimeError("请求期间角色、版本或隐私设置已变更，未确认同步")
                 counts[task] += 1
             except Exception as exc:
+                if bodies and not row[dirty]:
+                    # 包括强制同步和仅正文有变化的原本干净的页面。
+                    with conn:
+                        conn.execute("UPDATE customers SET notion_dirty=1 WHERE wxid=? AND customer_code=?",
+                                     (key, row['customer_code']))
                 errors.append(f"{label}: {exc}")
     return counts
 
@@ -287,79 +315,36 @@ def _iso_date_or_none(val: str) -> dict[str, str] | None:
     return None
 
 
-def _build_customer_notion_blocks(
-    c: dict[str, Any],
-    recent_msgs: list[dict[str, Any]],
-    recent_moments: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """仅用于新建客户页面；输入已经过隐私开关过滤。"""
-    blocks: list[dict[str, Any]] = []
-
-    if any(c.get(k) for k in ("persona_tags", "occupation_family", "hobbies_interests", "comm_habits", "decision_style", "persona_summary")):
-        persona_lines = []
-        if c.get("persona_tags"):
-            persona_lines.append(f"🏷️ 画像标签：{c['persona_tags']}")
-        if c.get("occupation_family"):
-            persona_lines.append(f"👔 职业与家庭：{c['occupation_family']}")
-        if c.get("hobbies_interests"):
-            persona_lines.append(f"🎨 兴趣与生活喜好：{c['hobbies_interests']}")
-        if c.get("comm_habits"):
-            persona_lines.append(f"⏰ 作息与沟通习惯：{c['comm_habits']}")
-        if c.get("decision_style"):
-            persona_lines.append(f"⚖️ 性格与决策风格：{c['decision_style']}")
-        if c.get("persona_summary"):
-            persona_lines.append(f"💡 相处与攻单心法：{c['persona_summary']}")
-        blocks.append(
-            {
-                "object": "block",
-                "type": "callout",
-                "callout": {
-                    "icon": {"type": "emoji", "emoji": "🧠"},
-                    "color": "purple_background",
-                    "rich_text": _rt("深度用户画像（长期聊天+朋友圈沉淀）\n" + "\n".join(persona_lines)),
-                },
-            }
-        )
-
-    if c.get("moments_insights") or recent_moments:
-        blocks.append(
-            {
-                "object": "block",
-                "type": "heading_3",
-                "heading_3": {"rich_text": _rt("🌟 近期朋友圈动态与破冰线索")},
-            }
-        )
-        if c.get("moments_insights"):
-            blocks.append(
-                {
-                    "object": "block",
-                    "type": "quote",
-                    "quote": {"rich_text": _rt(f"AI 破冰提炼：{c['moments_insights']}")},
-                }
-            )
-        for s in recent_moments[:5]:
-            blocks.append(
-                {
-                    "object": "block",
-                    "type": "bulleted_list_item",
-                    "bulleted_list_item": {"rich_text": _rt(f"[{s['time_text']}] {s['content'] or '[图片/视频动态]'}")},
-                }
-            )
-
-    if recent_msgs:
-        blocks.append({"object": "block", "type": "heading_3",
-                       "heading_3": {"rich_text": _rt(f"💬 最近微信沟通实录（最新 {len(recent_msgs)} 条）")}})
-        for m in recent_msgs:
-            speaker = "🙋‍♂️ 我方销售" if m["direction"] == "me" else f"👤 {c.get('customer_name') or '客户'}"
-            line = f"[{m['time_text'][:16]}] {speaker}：{m['content'] or '[媒体消息]'}"
-            blocks.append(
-                {
-                    "object": "block",
-                    "type": "bulleted_list_item",
-                    "bulleted_list_item": {"rich_text": _rt(line)},
-                }
-            )
-    return blocks
+def _customer_body(conn, cfg, row, data):
+    """单个段落；画像已由 _export_row 过滤，原文只在独立授权后查询。"""
+    lines = []
+    for field, label in (("profile_notes", "画像纪要"), ("persona_tags", "画像标签"),
+                         ("occupation_family", "职业与家庭"), ("hobbies_interests", "兴趣与生活喜好"),
+                         ("comm_habits", "作息与沟通习惯"), ("decision_style", "性格与决策风格"),
+                         ("persona_summary", "相处与攻单心法"), ("moments_insights", "朋友圈线索")):
+        if data.get(field):
+            lines.append(f"{label}：{data[field][:1900]}")
+    if cfg.get("cloud_include_raw") == "1":
+        for table, fields, limit, title in (("moments", "", 5, "🌟 近期朋友圈"),
+                                             ("messages", "direction,", 12, "💬 最近微信沟通")):
+            items = conn.execute(f"SELECT time_text, {fields} content FROM {table} "
+                                 "WHERE wxid = ? AND is_demo = 0 ORDER BY create_time DESC, id DESC LIMIT ?",
+                                 (row["wxid"], limit)).fetchall()
+            if items:
+                lines.append(title)
+            for item in (reversed(items) if table == "messages" else items):
+                prefix = ""
+                if table == "messages":
+                    name = "我方销售" if item["direction"] == "me" else data.get("customer_name") or "客户"
+                    prefix = name[:95] + "："
+                stamp = _public_text(item['time_text'], row, cfg)[:16]
+                content = _public_text(item['content'], row, cfg)[:1900] or "[图片/媒体]"
+                lines.append(f"[{stamp}] {prefix}{content}")
+    text = "\n".join(lines).replace("\r\n", "\n").replace("\r", "\n").strip()
+    if cfg.get('cloud_include_wxid') != '1':
+        # 引用消息里还可能出现其他联系人的微信内部 ID。
+        text = re.sub(r'wxid_[a-zA-Z0-9_-]+', '[微信ID]', text, flags=re.IGNORECASE)
+    return text
 
 
 def _build_task_notion_blocks(t: dict[str, Any]) -> list[dict[str, Any]]:
@@ -387,15 +372,131 @@ def _build_task_notion_blocks(t: dict[str, Any]) -> list[dict[str, Any]]:
     return blocks
 
 
-def _new_customer_blocks(conn, cfg, row, data):
-    msgs, moments = [], []
-    if cfg.get("cloud_include_raw") == "1":
-        for table, fields, limit, dest in (("messages", "direction,", 12, msgs), ("moments", "", 5, moments)):
-            for r in conn.execute(f"SELECT time_text, {fields} content FROM {table} "
-                                  "WHERE wxid = ? AND is_demo = 0 ORDER BY create_time DESC, id DESC LIMIT ?",
-                                  (row["wxid"], limit)):
-                dest.append({**r, "content": _public_text(r["content"], row, cfg)})
-    return _build_customer_notion_blocks(data, msgs[::-1], moments)
+def _ensure_body_table(conn):
+    # 不缓存正文。追加前先落随机标记；回执丢失时只恢复这一次写入，绝不按标题认领旧块。
+    conn.execute("""CREATE TABLE IF NOT EXISTS notion_customer_blocks (
+        page_id TEXT PRIMARY KEY, customer_code TEXT NOT NULL, block_id TEXT UNIQUE,
+        marker TEXT NOT NULL UNIQUE, content_hash TEXT NOT NULL DEFAULT '', pending_hash TEXT NOT NULL DEFAULT ''
+    )""")
+
+
+def _digest(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def _body_state(conn, row):
+    state = conn.execute('SELECT * FROM notion_customer_blocks WHERE page_id=?', (row['notion_page_id'],)).fetchone()
+    if state and state['customer_code'] != row['customer_code']:
+        raise RuntimeError('Notion 正文所属客户不匹配')
+    return state
+
+
+def _body_changed(conn, row, text):
+    state = _body_state(conn, row)
+    if not state:
+        return bool(text)
+    if not state['block_id'] and not state['pending_hash']:
+        raise RuntimeError('Notion 正文登记不完整，无法确认归属')
+    return bool(state['pending_hash']) or state['content_hash'] != _digest(text)
+
+
+def _block_text(block):
+    return ''.join(part.get('text', {}).get('content', '') for part in block.get('paragraph', {}).get('rich_text', []))
+
+
+def _verify_block(block, page_id, block_id, marker, bot):
+    bid = _required_id(block.get('id'), block_id)
+    parent = block.get('parent', {})
+    text = _block_text(block)
+    if (bid == page_id or parent.get('type') != 'page_id' or parent.get('page_id') != page_id
+            or block.get('archived') or block.get('in_trash') or block.get('type') != 'paragraph'
+            or block.get('created_by', {}).get('id') != bot or block.get('last_edited_by', {}).get('id') != bot
+            or text.partition('\n')[0] != marker):
+        raise RuntimeError('Notion 正文块已移动、被手工修改或无法确认归属，未覆盖')
+    return bid, _digest(text.partition('\n')[2])
+
+
+def _recover_append(headers, url, marker):
+    """只有上次追加结果不明才分页查找；无完整结果或标记冲突时禁止再次追加。"""
+    match = None
+    seen = set()
+    params = {'page_size': 100}
+    while True:
+        res = _http_json('GET', url + '?' + urllib.parse.urlencode(params), headers)
+        if not isinstance(res.get('results'), list) or not isinstance(res.get('has_more'), bool):
+            raise RuntimeError('Notion 正文分页信息无效')
+        for block in res['results']:
+            if marker in _block_text(block):
+                if match is not None:
+                    raise RuntimeError('Notion 正文标记重复，无法确认归属')
+                match = block
+        if not res['has_more']:
+            return match
+        cursor = _required_id(res.get('next_cursor'))
+        if cursor in seen:
+            raise RuntimeError('Notion 正文分页游标重复')
+        seen.add(cursor)
+        params['start_cursor'] = cursor
+
+
+def _sync_customer_body(conn, headers, row, text, page, db_id, check):
+    page_id = row['notion_page_id']
+    state = _body_state(conn, row)
+    if not state and not text:
+        return
+    parent = page.get('parent', {})
+    if (parent.get('type') != 'database_id' or parent.get('database_id') != db_id
+            or page.get('archived') or page.get('in_trash')):
+        raise RuntimeError('Notion 客户页面不属于当前资料库')
+    bot = _required_id(page.get('last_edited_by', {}).get('id'))
+    base = 'https://api.notion.com/v1/blocks/'
+    children_url = base + page_id + '/children'
+    desired = _digest(text)
+    block_id = None
+    if state:
+        marker, block_id = state['marker'], state['block_id']
+        remote = (_http_json('GET', base + block_id, headers) if block_id else
+                  _recover_append(headers, children_url, marker))
+        if remote is not None:
+            block_id, actual = _verify_block(remote, page_id, block_id, marker, bot)
+            if actual not in (state['content_hash'], state['pending_hash']):
+                raise RuntimeError('Notion 正文已被改写，未覆盖')
+            # 上次 PATCH 超时也可能已生效，先确认实际版本，再决定是否需要新写入。
+            if state['pending_hash']:
+                with conn:
+                    conn.execute("""UPDATE notion_customer_blocks SET block_id=?,content_hash=?,pending_hash=''
+                                    WHERE page_id=?""", (block_id, actual, page_id))
+            if actual == desired:
+                return
+        elif block_id:
+            raise RuntimeError('无法核实已登记的 Notion 正文块')
+    else:
+        marker = '🔄 CRM 自动更新 · ' + secrets.token_hex(8)
+
+    content = marker + ('\n' + text if text else '')
+    # 即使全是双 UTF-16 单元字符也不超过每段 2000；各字段分别限长，不挤掉最新消息。
+    rich = [{'type': 'text', 'text': {'content': content[i:i+950]}} for i in range(0, len(content), 950)]
+    payload = {'paragraph': {'rich_text': rich}}
+    with conn:
+        if not state:
+            conn.execute('INSERT INTO notion_customer_blocks(page_id,customer_code,marker) VALUES(?,?,?)',
+                         (page_id, row['customer_code'], marker))
+        conn.execute('UPDATE notion_customer_blocks SET pending_hash=? WHERE page_id=?', (desired, page_id))
+    check()
+    if block_id:
+        result = _http_json('PATCH', base + block_id, headers, payload)
+    else:
+        res = _http_json('PATCH', children_url, headers, {
+            'children': [{'object': 'block', 'type': 'paragraph', **payload}]})
+        if not isinstance(res.get('results'), list) or len(res['results']) != 1:
+            raise RuntimeError('Notion 未确认追加唯一正文块')
+        result = res['results'][0]
+    bid, actual = _verify_block(result, page_id, block_id, marker, bot)
+    if actual != desired:
+        raise RuntimeError('Notion 正文回执内容不匹配')
+    with conn:
+        conn.execute("UPDATE notion_customer_blocks SET block_id=?,content_hash=?,pending_hash='' WHERE page_id=?",
+                     (bid, actual, page_id))
 
 
 def init_notion_databases(db_path: pathlib.Path) -> dict[str, Any]:
@@ -721,12 +822,26 @@ def _sync_notion(conn, force_all):
             url += f"/{page_id}"
         else:
             body["parent"] = {"database_id": task_db_id if task else cust_db_id}
-            blocks = _build_task_notion_blocks(data) if task else _new_customer_blocks(conn, cfg, row, data)
-            if blocks:
-                body["children"] = blocks
+            if task:
+                blocks = _build_task_notion_blocks(data)
+                if blocks:
+                    body["children"] = blocks
         check()
         res = _http_json("PATCH" if page_id else "POST", url, headers, body)
-        return _required_id(res.get("id"), page_id)
+        rid = _required_id(res.get("id"), page_id)
+        if not task and '_notion_body' in data:
+            if not page_id:
+                # 建页与追加是两次独立请求。先保存 ID，正文失败或中途改角色也不能重复建页。
+                with conn:
+                    cur = conn.execute("""UPDATE customers SET notion_page_id=?, notion_dirty=1
+                                          WHERE wxid=? AND customer_code=? AND notion_page_id=''""",
+                                       (rid, row['wxid'], row['customer_code']))
+                    if not cur.rowcount:
+                        raise RuntimeError('建页期间客户或页面绑定已变更')
+                row['notion_page_id'] = rid
+            check()
+            _sync_customer_body(conn, headers, row, data['_notion_body'], res, cust_db_id, check)
+        return rid
 
     counts = _push_rows(conn, cfg, "notion", force_all, send, errors, conflicts)
     return _result(conn, "notion", counts, errors, pulled_completed_tasks=pulled)
@@ -990,7 +1105,7 @@ def _sync_feishu(conn, force_all):
 def main() -> None:
     p = argparse.ArgumentParser(description="Notion / 飞书多维表格一键建表与增量推送工具")
     p.add_argument("--db", default=None)
-    p.add_argument("--force-all", action="store_true", help="强制刷新受管属性，不改已有页面正文")
+    p.add_argument("--force-all", action="store_true", help="强制刷新受管属性及已授权的 Notion 专属客户正文")
     sub = p.add_subparsers(dest="action", required=True)
     sub.add_parser("notion-init")
     sub.add_parser("notion-sync")
