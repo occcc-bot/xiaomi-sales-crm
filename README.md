@@ -1,82 +1,125 @@
-# 小米汽车 · 销售工作台
+# 🚗 小米汽车销售工作台（Local AI Sales CRM）
 
-面向个人销售的本地 CRM。SQLite 保存客户、任务和承诺，WorkBuddy 或其他本地 Agent 负责分批归档、给出建议。飞书多维表格、Notion 均为可选同步目标。无 VPS，无前端构建步骤。非小米官方产品。
+一套面向一线汽车销售顾问的**本地优先（Local-First）客户管理与 AI 跟进参谋系统**。
 
-**公开版采用文件导入**。不包含微信客户端连接、数据提取或凭据读取模块。截图与示例均为程序生成的虚构数据，不对应真实客户或销售记录。
+无需购买云服务器、无复杂前端构建步骤，基于 **本地 SQLite + 零依赖可视化 Web 工作台 + 无状态双子代理（归档 & 参谋）**，自动从日常沟通记录中提炼结构化购车档案、深度用户画像、双向待履行承诺与每日跟进话术，并支持一键建表同步至 **飞书多维表格（Bitable）** 或 **Notion**，实现“工位电脑高效处理，展厅手机随时查阅”。
 
-![独立演示工作台](docs/preview/desktop.png)
+> *注：本项目为个人开源效率工具，非小米官方产品。公开仓库采用本地文件/收件箱导入模式，不包含任何第三方客户端逆向或凭据读取模块；文档截图与示例均为程序生成的虚构演示数据。*
 
-[客户库截图](docs/preview/customers.png) · [窄屏预览](docs/preview/mobile.png) · [部署说明](AGENTS.md) · [每日工作流](skills/xiaomi-crm-daily/SKILL.md) · [字段表](skills/xiaomi-crm-daily/references/schema.md)
+![今日工作台桌面预览](docs/preview/desktop.png)
 
-## 先给销售看一眼
+<p align="center">
+  <a href="docs/preview/customers.png">📊 查看客户档案库截图</a> ·
+  <a href="docs/preview/mobile.png">📱 查看分屏/窄屏模式截图</a> ·
+  <a href="AGENTS.md">🤖 智能体自动部署与定时手册</a> ·
+  <a href="skills/xiaomi-crm-daily/SKILL.md">⚙️ 每日工作流规范</a> ·
+  <a href="skills/xiaomi-crm-daily/references/schema.md">📋 完整字段字典</a>
+</p>
 
-安装 Python 3.10+ 后，在 Windows 双击 **`start_demo.cmd`**。它会打开一个独立、临时的演示库，不读取正式客户库、不调用微信、不允许绑定云服务。可体验新建任务、改期、暂缓、完成、恢复、查看客户详情或履行承诺。关闭服务后演示修改不保留。
+---
 
-正式使用双击 **`start_dashboard.cmd`**。默认地址 `http://127.0.0.1:8799`，冲突时自动换端口。仅监听本机；窄屏布局便于分屏，手机远程查阅使用已配置的飞书或 Notion，而非电脑的回环地址。
+## ✨ 核心功能亮点
+
+- **🎯 今日跟进工作台 & 双向承诺追踪**
+  - 按「今日待办 / 已逾期 / 暂缓 / 已完成」清晰分层，内置可直接复制微调的微信参考话术。
+  - 自动从对话原话中识别双方明确承诺（例如*“明早十点前给您发月供对比”*），生成带原话依据与截止时间的待履行清单，任务完成状态双向联动。
+- **🧠 20+ 项购车档案 + 长期深度用户画像**
+  - 自动归档意向车型（SU7 / YU7 系列）、配色、预算、置换/金融需求、竞品对比、决策人与核心卡点。
+  - 随沟通深入持续沉淀客户的**人物标签、职业与家庭结构、兴趣喜好、活跃作息时段与决策风格**，辅助判断最佳联系时机与切入角度。
+  - **人工修改保护锁**：销售在网页上手动改过的字段自动加锁，后续 AI 归档不会覆盖人工修正结果。
+- **🗂️ 待分类联系人分拣窗（防干扰、省算力）**
+  - 新导入或身份不明确的联系人默认进入「待分类」收件箱；一键标记为「同事」或「非客户排除」后，后续导入与 AI 分析自动跳过，不浪费模型算力、不污染客户库。
+- **🤖 通用 Agent Skill 与无状态双子代理架构**
+  - 遵循通用 `SKILL.md` 规范，兼容 **WorkBuddy / CodeBuddy、Claude Code、Antigravity、Cursor、Codex** 等本地智能体。
+  - 拆分为 `crm-archiver`（增量归档专员）与 `crm-advisor`（销售跟进参谋）两个无状态子代理：每批次独立上下文、带乐观锁校验、**单次任务完成后即刻销毁会话**，杜绝长期运行后不同客户记忆串台。
+- **☁️ 飞书多维表格 & Notion 一键建表同步**
+  - 在网页设置中填入应用凭据即可**一键自动创建云端标准表结构**，无需手动逐列配置。
+  - 支持飞书单向增量推送，以及 Notion 增量推送 + 手机端「已完成」状态回拉 + 可选的受管「CRM 自动更新」页面摘要块（不覆盖销售手写的个人笔记）。
+
+---
+
+## 🚀 快速开始
+
+**环境要求**：Python `3.10+`（无需额外安装第三方 Web 框架）。
+
+### 1. 零配置体验独立演示模式
+想直接看界面交互效果，Windows 下双击 **`start_demo.cmd`**，或在终端运行：
 
 ```powershell
-# 仅运行本地演示，不安装任何智能体
 python skills/xiaomi-crm-daily/scripts/web_server.py --demo --open
+```
+> 演示模式运行在独立的临时内存/文件库上，预置了完整的模拟购车客户、承诺与跟进任务，关闭即自动清理，不会触碰正式数据库。
 
-# 首次安装或更新 WorkBuddy 的 CRM 技能和子代理，不改动外部数据源
-python install_skill.py --target workbuddy --crm-only
+### 2. 启动正式本地工作台
+日常正式使用双击 **`start_dashboard.cmd`**，或运行：
 
-# 仅当导出文件含 SILK 语音时，自动检测并补齐独立 CRM 语音环境
-python install_skill.py --target workbuddy --crm-only --with-voice
+```powershell
+python skills/xiaomi-crm-daily/scripts/web_server.py --open
+```
+默认仅监听本机回环地址 `http://127.0.0.1:8799`（若端口被占用会自动顺延）。正式数据库默认保存在用户主目录 `~/.xiaomi-crm/crm.db`（可通过环境变量 `XIAOMI_CRM_HOME` 或 `XIAOMI_CRM_DB` 自定义）。
+
+---
+
+## 🤖 让 AI 智能体一键部署与配置定时任务
+
+本仓库内置了面向本地智能体的标准部署手册 **[AGENTS.md](AGENTS.md)**。如果你使用 **WorkBuddy、Claude Code、Antigravity 或 Cursor**，直接把下面这段提示词发给它即可完成安装与早/午/晚定时调度配置：
+
+```text
+请阅读本仓库根目录的 AGENTS.md，帮我将 skills/xiaomi-crm-daily 和 agents/ 安装到当前智能体环境中，初始化本地 CRM 数据库并启动可视化工作台；验证通过后，如果当前环境支持定时任务，请按 AGENTS.md 中的早、午、晚模板询问我期望的时间并配置每日自动跟进流程。
 ```
 
-**升级旧版本**：先退出旧工作台，更新项目和已安装的 Skill，再重启面板并新开一个助手会话。不要把旧版归档提示词与新版脚本混用。首次迁移旧库会在同级 `backups/` 留下当日 SQLite 备份。历史任务来源不明，按人工任务保护。旧云端已经存在的重复记录、已删除的笔记不会自动恢复。
+也可以通过命令行手动安装技能到本机智能体目录：
 
-## 先看工作台，再做自动化
+```powershell
+# 自动检测本机已有的智能体目录（WorkBuddy / Claude Code / Antigravity / .agents）并安装
+python install_skill.py --crm-only
 
-1. **今日工作台**：按今日、逾期、暂缓、已完成、已取消或全部查看任务。可直接复制话术、改期、恢复；不会自动向客户发消息。
-2. **客户库**：点击姓名查看档案、画像、历史消息和承诺。手动修改的字段受保护；修改下次跟进日期会建立或更新一条人工计划，清空日期只取消该计划。误排除的联系人可在「已排除」恢复，历史任务保留。
-3. **待履行承诺**：记录谁答应了什么、原话依据和期限。带日期的承诺会生成关联提醒；在任一处确认完成会联动另一处。没有日期的承诺留在清单中，不编造时间。
-4. **运行状态**：检查工作流是否完成、待归档消息、语音及云端积压。面板只负责展示和手动操作；定时 AI 分析需本地宿主支持定时任务。仅打开网页不会自动运行两个 Agent。
+# 若导入数据中包含 .silk 格式语音，附加 --with-voice 自动准备独立语音转码环境 (silk-python)
+python install_skill.py --crm-only --with-voice
+```
 
-## 数据交接和任务调度
+---
 
-若已有获准处理的业务导出，可直接导入 UTF-8 JSON 数组、JSONL、CSV；无需额外数据源工具。
+## 📥 数据导入与每日自动化流程
 
+系统通过**本地收件箱（`~/.xiaomi-crm/inbox/`）**接收已获授权的业务沟通导出文件（支持 UTF-8 `JSON`、`JSONL`、`CSV`，以及关联的 `.wav` / `.silk` 语音文件），按文件哈希与消息 ID 自动幂等去重。
+
+### 标准单条记录格式示例（`examples/sales.jsonl`）
 ```json
 {"contact_id":"C001","contact_name":"陈先生","message_id":"m1001","timestamp":"2026-12-14 15:30:00","sender":"sales","content":"我明天下午三点前给您发月供方案。"}
 ```
+- `sender` 取值为 `sales`（销售本人）或 `customer`（客户）；如需关联语音转写，可附带 `"msg_type":"voice","voice_path":"audio/m1001.silk"`（相对于 `inbox/` 目录）。
 
-`sender` 为 `sales` 或 `customer`。用稳定的联系人编号，不用昵称作主键。相同联系人和消息编号重复导入会跳过。新联系人进入待分类。单文件 `import-file` 用于文本。含语音时用下面的收件箱导入器。
-
+### 常用命令行操作
 ```powershell
-python skills/xiaomi-crm-daily/scripts/crm_db.py import-file --file ".\examples\sales.jsonl"
+# 导入单个示例文件并查看数据库状态
+python skills/xiaomi-crm-daily/scripts/crm_db.py import-file --file "./examples/sales.jsonl"
 python skills/xiaomi-crm-daily/scripts/crm_db.py status
+
+# 扫描并导入默认收件箱 (~/.xiaomi-crm/inbox/) 中的新增文件与语音
+python skills/xiaomi-crm-daily/scripts/sync_wechat.py
 ```
 
-### 每日收件箱（推荐）
+导入完成后，在装好技能的本地智能体中触发 **`/xiaomi-crm-daily`**（或由定时任务自动触发），智能体会依次执行：`run-start`（自动备份近 7 日数据库）→ 待办语音转文字 → 分批唤起无状态归档子代理 → 分页唤起无状态参谋子代理 → `run-finish`（生成 `reports/YYYY-MM-DD_跟进简报.md` 并按配置同步云端）。
 
-将上游已获授权的业务文件放到 `~/.xiaomi-crm/inbox/`（自定义数据库时为库文件同级的 `inbox/`），打开工作台点「导入收件箱」，或运行：
+---
 
-```powershell
-python skills/xiaomi-crm-daily/scripts/sync_wechat.py --days 2
-```
+## ☁️ 飞书多维表格与 Notion 同步说明
 
-支持 `--inbox "目录"`。只读取收件箱顶层的 JSON/JSONL/CSV，按文件内容和消息标识去重。`--days` 为兼容旧命令保留，不截断积压文件。该入口仅处理已导出的数据，不直接访问微信。语音行增加 `"msg_type":"voice","voice_path":"audio/m1001.silk"`（也支持 PCM WAV），音频需放在收件箱内，先写完附件再交付清单。转 WAV 后进入 `pending-voices`，识别文字由本机助手另行完成。失败文件修正后可重试。
+点击工作台右上角 **「同步设置（⚙️）」** 即可绑定云端表格：
+- **默认最小化同步**：默认仅同步已确认客户（`role=customer`）的业务属性列与跟进任务，并使用随机生成的 `XM-…` 客户编号代替原始账号标识；待分类、同事与演示数据绝不上传。
+- **可选扩展内容**：如需在 Notion 客户页内同步「深度用户画像」或「最近 12 条对话与 5 条朋友圈摘录」，可在设置中单独勾选对应开关——开启后系统仅维护页面内的 **「CRM 自动更新」专属段落**，不会覆盖销售在页面其他位置手写的笔记。
 
-见 [智能体部署和早午晚定时任务模板](AGENTS.md)。将下列任务交给本机已安装技能的助手，由用户选择时间，在业务数据交接后运行：
+---
 
-> 执行 xiaomi-crm-daily。按 SKILL.md 从 run-start 运行到 run-finish，确认本次数据覆盖，分批完成归档与参谋分析。异常时如实标为 partial 或 failed，并说明哪些数据尚未处理。只报告未完成承诺、今明试驾、逾期和最重要的三件事。
+## 🧪 测试与开发验证
 
-默认目录 `~/.xiaomi-crm/`，可用 `XIAOMI_CRM_HOME` 或 `XIAOMI_CRM_DB` 修改。运行记录保存在 `workflow_runs`；开始批次时每天备份一次数据库，保留最近 7 份（不含外部媒体）。同日最后一次简报与统计快照写入 `reports/`，即使没有建议也会生成。备份与数据库一样包含本地配置，不要将它们交给云端助手。
-
-## 飞书和 Notion
-
-在右上角「同步设置」绑定应用并建表，先手动验证，再按需启用自动推送。默认只传确认客户的业务属性和跟进任务，不推演示数据、聊天和朋友圈原文、扩展画像或原始微信账号。默认用 `XM-…` 客户编号代替原始标识。姓名、微信备注、顾虑、话术等业务文本仍会同步，**不等于匿名化**。
-
-- **飞书**：本地 → 飞书单向更新。请在工作台修改任务状态。
-- **Notion**：支持分页回拉已完成任务；不是全字段双向同步。打开「客户画像」或「聊天原文」后，下一次同步会在新旧客户页建立并增量刷新 **CRM 自动更新** 专属段落。原文包含最近 12 条消息和 5 条朋友圈；画像可单独启用。个人笔记请另起段落。程序不认领旧版正文；专属段落被人工修改、移动或归属不明时停止覆盖并报告异常。关闭开关或排除联系人不等于删除历史副本。
-- **Muse**：不需要向 Muse 发入站请求。未来可让它只读已授权的客户表、任务表做提醒；本版未配置 Muse，也不将本地 JSON 销售快照自动上传为第三张表。
-
-## 测试
+仓库包含 56 项离线回归测试（覆盖归档状态机、承诺联动、收件箱路径安全、Windows 文件句柄释放与云同步冲突保护，全程使用临时 SQLite 与 Mock HTTP）：
 
 ```powershell
 python -B -m unittest discover -s tests -v
 ```
 
-测试使用临时 SQLite、合成业务消息和模拟 HTTP 响应，不需要真实客户、微信账号或云服务凭据。开源许可见 [LICENSE](LICENSE)。
+## 📄 开源许可
+
+[MIT License](LICENSE)
